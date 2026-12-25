@@ -15,7 +15,7 @@ send their answers. Everything else is kept to a minimum, so that the header can
 | Area | Choice |
 | --- | --- |
 | Transport | Left to libcurl, including TLS, certificates, HTTP/2 and proxies |
-| Scope | Any method with a plain response, and POST of JSON text with a streamed (SSE) response |
+| Scope | Any method, with a response that is read at once, as events (SSE) or piece by piece |
 | JSON | Text in, text out. Use any JSON library, such as [njson](https://github.com/eiichiroi/njson) |
 | Errors | `std::expected` only, no exceptions |
 | Threads | Requests block. Run them on a worker thread, and stop them from another one |
@@ -30,6 +30,8 @@ Cookies, multipart uploads, WebSocket, retries and connection reuse are left out
 | `nhttp::request(method, url, body, options)` | Waits for all of it |
 | `nhttp::post_json(url, body, options)` | Waits for all of it |
 | `nhttp::post_sse_stream(url, body, on_data, options)` | Calls `on_data` for each event as it arrives |
+| `nhttp::request_sse_stream(method, url, body, on_data, options)` | Calls `on_data` for each event as it arrives |
+| `nhttp::request_stream(method, url, body, on_data, options)` | Calls `on_data` for each piece of the body as it arrives |
 
 `nhttp::url_encode(text)` prepares text for a URL. All the others return a `std::expected<nhttp::HttpResponse, std::string>`.
 
@@ -107,6 +109,23 @@ const auto response = nhttp::post_sse_stream("https://api.example.com/v1/chat", 
   event stream has a 2xx status and the type `text/event-stream`.
 - `on_data` must not throw. An exception ends the program.
 
+`post_sse_stream` sends JSON text. For any other request, such as a `GET`, use `request_sse_stream`.
+
+### Large downloads
+
+`request_stream` passes on the body piece by piece, so that it never has to fit in memory:
+
+```cpp
+std::ofstream file("data.zip", std::ios::binary);
+const auto response = nhttp::request_stream("GET", "https://example.com/data.zip", "", [&](std::string_view bytes) {
+    return static_cast<bool>(file << bytes);    // stops receiving when writing fails
+});
+if (!response || response->status != 200 || !file.flush()) std::println("download failed");
+```
+
+Pieces can end anywhere, even in the middle of a character. As with events, only a 2xx response is passed on, and the text of
+an error is in `body`.
+
 ### Stop from another thread
 
 `on_data` only runs when something arrives. To interrupt a request while the server is silent, pass a `std::stop_token`:
@@ -127,13 +146,14 @@ source.request_stop();    // the request ends within about a second
 | `headers` | none | Sent with the request, as pairs of a name and a value |
 | `connect_timeout` | 30 seconds | Longest time to connect |
 | `idle_timeout` | 300 seconds | Longest time without receiving anything, `0s` for no limit |
+| `total_timeout` | none | Longest time for the whole request, with its redirects |
 | `max_redirects` | 0 | Most redirects to follow, for `GET` and `HEAD` |
 | `max_size` | 64 MiB | Most bytes in a body, or in one event of a stream, `0` for no limit |
 | `stop` | none | Ends the request from another thread |
 
 In `{.max_size = ..., .stop = ...}`, C++ requires the options in this order.
 
-There is no limit on the total time, because a streamed answer can take long. For the same reason, `max_size`
+There is no limit on the total time by default, because a streamed answer can take long. For the same reason, `max_size`
 does not limit a stream as a whole. A response that is too large is an error. Compressed responses
 are decompressed, and the limit counts the decompressed bytes.
 
@@ -142,7 +162,7 @@ are decompressed, and the limit counts the decompressed bytes.
 - Each request opens a new connection.
 - Clang needs the standard library of GCC, because its own does not have `std::move_only_function`. Clang 23 is tested by
   hand, not in CI.
-- Streams are not compressed.
+- Server-Sent Events are not compressed.
 - A server that ends a stream early by closing the connection cannot always be told from a normal end. Check for the last
   event of your API, such as `[DONE]`.
 

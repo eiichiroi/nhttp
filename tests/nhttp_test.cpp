@@ -224,6 +224,22 @@ TEST(PostJson, LimitsTheSize) {
     EXPECT_EQ(response.error(), "response is larger than max_size");
 }
 
+TEST(PostJson, TimesOutInTotal) {
+    // Something arrives all the time, so idle_timeout does not end it
+    const auto drip = [](Connection& c) {
+        c.read_request();
+        c.send("HTTP/1.1 200 OK\r\n\r\n");
+        for (int i = 0; i < 50; ++i) {
+            c.send("x");
+            std::this_thread::sleep_for(100ms);
+        }
+    };
+    Server server(drip);
+    const auto start = Clock::now();
+    EXPECT_FALSE(nhttp::post_json(server.url, "{}", {.total_timeout = 1s}));
+    EXPECT_LT(Clock::now() - start, 3s);
+}
+
 // ── get, request ──
 
 // The request that the server receives, answered with an empty response
@@ -346,6 +362,17 @@ TEST(Redirect, DropsSecretsForAnotherHost) {
     EXPECT_EQ(response->body, "other");
     EXPECT_FALSE(request.contains("secret")) << request;
     EXPECT_TRUE(request.contains("\r\nuser-agent: me\r\n")) << request;
+}
+
+TEST(Redirect, CountsTowardsTheTotalTime) {
+    Server server([](Connection& c) {
+        c.read_request();
+        std::this_thread::sleep_for(700ms);
+        c.send("HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n");
+    });
+    const auto start = Clock::now();
+    EXPECT_FALSE(nhttp::get(server.url, {.total_timeout = 1s, .max_redirects = 100}));
+    EXPECT_LT(Clock::now() - start, 4s);
 }
 
 TEST(Redirect, RejectsOtherProtocols) {
@@ -499,6 +526,67 @@ TEST(PostSseStream, ReportsABrokenStream) {
     Events events;
     EXPECT_FALSE(nhttp::post_sse_stream(server.url, "{}", append_to(events)));
     EXPECT_EQ(events, Events{"1"});
+}
+
+// ── request_stream, request_sse_stream ──
+TEST(RequestStream, PassesOnTheBytes) {
+    const std::string text(1'000'000, 'x');
+    Server server(reply("HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n" + text));
+    std::string received;
+    int calls = 0;
+    const auto append = [&](std::string_view bytes) {
+        received += bytes;
+        ++calls;
+        return true;
+    };
+    const auto response = nhttp::request_stream("GET", server.url, "", append, {.max_size = 10});
+    ASSERT_TRUE(response) << response.error();
+    EXPECT_EQ(response->status, 200);
+    EXPECT_EQ(response->header("content-length"), "1000000");
+    EXPECT_EQ(response->body, "");
+    EXPECT_TRUE(received == text);
+    EXPECT_GT(calls, 1);
+}
+
+TEST(RequestStream, CallbackStopsTheTransfer) {
+    Server server([](Connection& c) {
+        c.read_request();
+        c.send("HTTP/1.1 200 OK\r\n\r\nabc");
+        EXPECT_TRUE(c.wait_for_close());
+    });
+    const auto response = nhttp::request_stream("GET", server.url, "", [](std::string_view) { return false; });
+    ASSERT_TRUE(response) << response.error();
+    EXPECT_EQ(response->status, 200);
+}
+
+TEST(RequestStream, OnlyPassesOnASuccess) {
+    int count = 0;
+    Server server([&](Connection& c) {
+        c.read_request();
+        if (++count == 1) c.send("HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 5\r\n\r\nmoved");
+        else c.send("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnone");
+    });
+    Events pieces;
+    const auto response = nhttp::request_stream("GET", server.url, "", append_to(pieces), {.max_redirects = 1});
+    ASSERT_TRUE(response) << response.error();
+    EXPECT_EQ(response->status, 404);
+    EXPECT_EQ(response->body, "none");
+    EXPECT_EQ(pieces, Events{});
+}
+
+TEST(RequestSseStream, WorksWithGet) {
+    std::string request;
+    Server server([&](Connection& c) {
+        request = c.read_request();
+        c.send(sse_head + "data: 1\n\ndata: 2\n\n");
+    });
+    Events events;
+    const auto response = nhttp::request_sse_stream("GET", server.url, "", append_to(events));
+    server.join();
+    ASSERT_TRUE(response) << response.error();
+    EXPECT_EQ(events, (Events{"1", "2"}));
+    EXPECT_TRUE(request.starts_with("GET /v1 ")) << request;
+    EXPECT_TRUE(request.contains("\r\nAccept: text/event-stream\r\n")) << request;
 }
 
 // ── Event format ──

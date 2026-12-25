@@ -13,7 +13,7 @@
 | 領域 | 方針 |
 | --- | --- |
 | 通信 | TLS、証明書、HTTP/2、プロキシを含めて libcurl 任せ |
-| 機能 | 任意のメソッドと通常の応答、JSON 文字列の POST とストリーム(SSE)の応答 |
+| 機能 | 任意のメソッド。応答はまとめて、ストリーム(SSE)で、または届いた分ずつ受け取れます |
 | JSON | 入力も出力も文字列。[njson](https://github.com/eiichiroi/njson) など、好きな JSON ライブラリと組み合わせられます |
 | エラー処理 | `std::expected` のみ。例外なし |
 | スレッド | リクエストは完了まで戻りません。ワーカースレッドで実行し、別のスレッドから中断します |
@@ -28,6 +28,8 @@ Cookie、multipart のアップロード、WebSocket、再試行、接続の再�
 | `nhttp::request(method, url, body, options)` | 全体が届くまで待つ |
 | `nhttp::post_json(url, body, options)` | 全体が届くまで待つ |
 | `nhttp::post_sse_stream(url, body, on_data, options)` | イベントが届くたびに `on_data` を呼ぶ |
+| `nhttp::request_sse_stream(method, url, body, on_data, options)` | イベントが届くたびに `on_data` を呼ぶ |
+| `nhttp::request_stream(method, url, body, on_data, options)` | 本文の一部が届くたびに `on_data` を呼ぶ |
 
 `nhttp::url_encode(text)` は、文字列を URL に入れられる形にします。それ以外の関数は、いずれも `std::expected<nhttp::HttpResponse, std::string>` を返します。
 
@@ -99,6 +101,22 @@ const auto response = nhttp::post_sse_stream("https://api.example.com/v1/chat", 
 - HTTP エラーなど、応答がイベントストリームでない場合は、`on_data` を呼ばず、内容を `body` に入れます。イベントストリームとして扱うのは、ステータスが 2xx で、種類が `text/event-stream` の応答です。
 - `on_data` から例外を投げないでください。投げるとプログラムが終了します。
 
+`post_sse_stream` は JSON 文字列を送ります。`GET` など、それ以外のリクエストには `request_sse_stream` を使ってください。
+
+### 大きなファイルのダウンロード
+
+`request_stream` は本文を届いた分ずつ渡すので、全体をメモリに載せずに済みます。
+
+```cpp
+std::ofstream file("data.zip", std::ios::binary);
+const auto response = nhttp::request_stream("GET", "https://example.com/data.zip", "", [&](std::string_view bytes) {
+    return static_cast<bool>(file << bytes);    // stops receiving when writing fails
+});
+if (!response || response->status != 200 || !file.flush()) std::println("download failed");
+```
+
+区切りの位置は決まっておらず、文字の途中で分かれることもあります。イベントと同じく、渡すのは 2xx の応答だけで、エラーの内容は `body` に入ります。
+
 ### 別のスレッドから中断する
 
 `on_data` が呼ばれるのは、何かが届いたときだけです。サーバーが黙っている間にも中断できるようにするには、`std::stop_token` を渡します。
@@ -119,19 +137,20 @@ source.request_stop();    // the request ends within about a second
 | `headers` | なし | リクエストと一緒に送るヘッダ(名前と値の組) |
 | `connect_timeout` | 30 秒 | 接続にかけられる最長時間 |
 | `idle_timeout` | 300 秒 | 何も届かない状態の最長時間。`0s` で無制限 |
+| `total_timeout` | なし | リダイレクトを含む、リクエスト全体の最長時間 |
 | `max_redirects` | 0 | `GET` と `HEAD` でリダイレクトに従う最大回数 |
 | `max_size` | 64 MiB | 本文、またはストリームの 1 イベントの最大バイト数。`0` で無制限 |
 | `stop` | なし | 別のスレッドからリクエストを中断する |
 
 `{.max_size = ..., .stop = ...}` のように書くときは、C++ の規則により、この順番で並べる必要があります。
 
-ストリームの応答は長くかかることがあるため、全体の時間には制限がありません。同じ理由で、`max_size` もストリーム全体の大きさは制限しません。大きすぎる応答はエラーになります。圧縮された応答は展開し、展開後の大きさで数えます。
+ストリームの応答は長くかかることがあるため、既定では全体の時間を制限しません。同じ理由で、`max_size` もストリーム全体の大きさは制限しません。大きすぎる応答はエラーになります。圧縮された応答は展開し、展開後の大きさで数えます。
 
 ### 制限
 
 - リクエストごとに新しく接続します。
 - Clang では GCC の標準ライブラリが必要です。Clang のものには `std::move_only_function` がないためです。Clang 23 での動作は手元で確認したもので、CI では確認していません。
-- ストリームは圧縮なしで受け取ります。
+- Server-Sent Events は圧縮なしで受け取ります。
 - サーバーが途中で接続を閉じてストリームが終わった場合、正常な終了と区別できないことがあります。`[DONE]` など、使う API の最後のイベントが届いたかを確認してください。
 
 ## ビルドとテスト
