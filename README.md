@@ -30,11 +30,12 @@ Cookies, multipart uploads, WebSocket and retries are left out on purpose.
 | `nhttp::get(url, options)` | Waits for all of it |
 | `nhttp::request(method, url, body, options)` | Waits for all of it |
 | `nhttp::post_json(url, body, options)` | Waits for all of it |
-| `nhttp::post_sse_stream(url, body, on_data, options)` | Calls `on_data` for each event as it arrives |
-| `nhttp::request_sse_stream(method, url, body, on_data, options)` | Calls `on_data` for each event as it arrives |
-| `nhttp::request_stream(method, url, body, on_data, options)` | Calls `on_data` for each piece of the body as it arrives |
+| `nhttp::post_sse_stream(url, body, on_event, options)` | Calls `on_event` for each event as it arrives |
+| `nhttp::request_sse_stream(method, url, body, on_event, options)` | Calls `on_event` for each event as it arrives |
+| `nhttp::request_stream(method, url, body, on_bytes, options)` | Calls `on_bytes` for each piece of the body as it arrives |
 
-`nhttp::url_encode(text)` prepares text for a URL. All the others return a `std::expected<nhttp::HttpResponse, std::string>`.
+`nhttp::url_encode(text)` prepares text for a URL. All the others return a `nhttp::Result`, which is
+`std::expected<nhttp::HttpResponse, nhttp::Error>`.
 
 The examples print with `std::println`, which needs GCC 14 or later. The library itself does not use it.
 
@@ -46,7 +47,7 @@ The examples print with `std::println`, which needs GCC 14 or later. The library
 const auto response = nhttp::post_json("https://api.example.com/v1/chat", R"({"q": "Hello"})",
                                        {.headers = {{"Authorization", "Bearer " + api_key}}});
 if (!response) {
-    std::println("failed: {}", response.error());    // no complete response, such as a refused connection
+    std::println("failed: {}", response.error().message);    // no complete response, such as a refused connection
 } else if (response->status != 200) {
     std::println("HTTP {}: {}", response->status, response->body);
 } else {
@@ -55,6 +56,32 @@ if (!response) {
 ```
 
 An HTTP error such as 429 is a response, not a `std::unexpected`, because its body usually says what went wrong.
+
+### Errors
+
+An `Error` has a `kind` for the program and a `message` for people.
+
+```cpp
+if (!response) {
+    switch (response.error().kind) {
+        case nhttp::ErrorKind::connection: break;    // nothing was sent, so sending it again is safe
+        case nhttp::ErrorKind::stopped: return;      // asked for with a std::stop_token
+        default: std::println("failed: {}", response.error().message);
+    }
+}
+```
+
+| `ErrorKind` | Meaning |
+| --- | --- |
+| `invalid_request` | Nothing was sent: wrong URL, method or header, or the client is in use |
+| `connection` | Nothing was sent: the server was not found or did not accept the connection |
+| `certificate` | Nothing was sent: the certificate of the server is not trusted |
+| `timeout` | One of the timeouts in the options was reached |
+| `stopped` | The `stop` option ended the request |
+| `too_large` | The response is larger than `max_size` |
+| `redirect` | More redirects than `max_redirects`, or one that cannot be followed |
+| `transfer` | The connection broke. The server may have handled the request |
+| `other` | Anything else, such as running out of memory |
 
 ### Other methods
 
@@ -97,19 +124,21 @@ times, it returns the first one, and all of them are in `response->headers`. The
 
 ```cpp
 const auto response = nhttp::post_sse_stream("https://api.example.com/v1/chat", R"({"stream": true})",
-    [](std::string_view data) {
-        if (data == "[DONE]") return false;    // stop receiving
-        std::println("{}", data);
+    [](const nhttp::Event& event) {
+        if (event.data == "[DONE]") return false;    // stop receiving
+        std::println("{}", event.data);
         return true;
     });
 ```
 
-- `on_data` gets the text after `data:`, once per event. If an event has several `data:` lines, they are joined with line
-  breaks. The other fields (`event`, `id`, `retry`) and comments are skipped.
+- `on_event` is called once per event. `data` is the text after `data:`. If an event has several `data:` lines, they are
+  joined with line breaks.
+- `name` is the `event` field, or `message` if there is none. `id` is the last `id` that the server sent. The `retry` field,
+  comments and events without data are skipped.
 - Returning `false` ends the transfer at once. The result is still a response, not an error.
-- If the response is not an event stream, as with an HTTP error, `on_data` is not called and the text is in `body`. An
+- If the response is not an event stream, as with an HTTP error, `on_event` is not called and the text is in `body`. An
   event stream has a 2xx status and the type `text/event-stream`.
-- `on_data` must not throw. An exception ends the program.
+- `on_event` must not throw. An exception ends the program.
 
 `post_sse_stream` sends JSON text. For any other request, such as a `GET`, use `request_sse_stream`.
 
@@ -125,7 +154,8 @@ const auto response = nhttp::request_stream("GET", "https://example.com/data.zip
 if (!response || response->status != 200 || !file.flush()) std::println("download failed");
 ```
 
-Pieces can end anywhere, even in the middle of a character. As with events, only a 2xx response is passed on, and the text of
+Pieces can end anywhere, even in the middle of a character. Returning `false` ends the transfer, and `on_bytes` must not
+throw. As with events, only a 2xx response is passed on, and the text of
 an error is in `body`.
 
 ### Several requests to the same server
@@ -140,20 +170,20 @@ const auto second = client.post_json(url, body);    // uses the same connection
 ```
 
 - Only the connection is kept. Options and headers are given to each request.
-- Use a client from one thread at a time, and not inside its own `on_data`. It can be moved, but not copied.
+- Use a client from one thread at a time, and not inside its own callbacks. It can be moved, but not copied.
 - After a request that was stopped or failed, the next one connects again if it has to.
 - If the server closes a kept connection just as a request is sent, libcurl sends the request again on a new connection. In
   rare cases, the server handles a `POST` twice.
 
 ### Stop from another thread
 
-`on_data` only runs when something arrives. To interrupt a request while the server is silent, pass a `std::stop_token`:
+The callbacks only run when something arrives. To interrupt a request while the server is silent, pass a `std::stop_token`:
 
 ```cpp
 std::stop_source source;
 std::jthread worker([&] {
     const auto response = nhttp::post_json(url, body, {.stop = source.get_token()});
-    if (!response) std::println("{}", response.error());    // stopped
+    if (!response) std::println("{}", response.error().message);    // stopped
 });
 source.request_stop();    // the request ends within about a second
 ```
