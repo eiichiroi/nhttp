@@ -1,2 +1,3 @@
-# The standard Google style
+# The standard Google style with 120 columns
 BasedOnStyle: Google
+ColumnLimit: 120
