@@ -1,0 +1,184 @@
+// nhttp.hpp - a small single-header HTTP and Server-Sent Events client on top of libcurl
+//
+// Copyright (c) 2026 eiichiroi
+// SPDX-License-Identifier: MIT
+//
+//   nhttp::post_json(url, body, options)                 -> std::expected<HttpResponse, std::string>
+//   nhttp::post_sse_stream(url, body, on_data, options)  -> std::expected<HttpResponse, std::string>
+//
+// Requires libcurl 7.85 or later. Compile with -std=c++26 and link with -lcurl
+//
+// Conventions:
+//   - The error string is for failures without a complete response, such as a refused connection.
+//     An HTTP error such as 404 is a response, so check status.
+//   - Both functions block, and can be called from several threads at once.
+//   - Redirects are not followed, so that API keys in the headers never go to another host.
+#pragma once
+
+#include <curl/curl.h>
+
+#include <chrono>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace nhttp {
+
+struct HttpResponse {
+    long status = 0;
+    std::string body;
+};
+
+struct Options {
+    std::vector<std::pair<std::string, std::string>> headers = {};  // added to the Content-Type of JSON
+    std::chrono::seconds connect_timeout{30};
+    std::chrono::seconds idle_timeout{300};  // longest time without receiving anything, 0 for no limit
+    std::stop_token stop = {};               // ends the request with an error, within about a second
+};
+
+// Receives the data of one event. Return false to stop receiving. Must not throw.
+using OnData = std::move_only_function<bool(std::string_view)>;
+
+namespace detail {
+
+// Splits a stream into events. Chunks can end anywhere, even in the middle of a line.
+class SseParser {
+public:
+    explicit SseParser(OnData on_data) : on_data_(std::move(on_data)) {}
+
+    // Returns false once on_data asks to stop
+    bool feed(std::string_view chunk) {
+        for (char c : chunk) {
+            const bool after_cr = std::exchange(after_cr_, c == '\r');
+            if (c == '\n' && after_cr) continue;  // CR LF is one line end
+            if (c != '\r' && c != '\n') line_ += c;
+            else if (!end_line()) return false;
+        }
+        return true;
+    }
+
+private:
+    bool end_line() {
+        const std::string line = std::exchange(line_, {});
+        if (line.empty()) {  // an empty line ends the event
+            if (data_.empty()) return true;
+            data_.pop_back();  // the last line break
+            return on_data_(std::exchange(data_, {}));
+        }
+        // Other fields (event, id, retry) and comments are ignored
+        if (line == "data") data_ += '\n';
+        else if (line.starts_with("data: ")) data_ += line.substr(6) + '\n';
+        else if (line.starts_with("data:")) data_ += line.substr(5) + '\n';
+        return true;
+    }
+
+    OnData on_data_;
+    std::string line_;
+    std::string data_;  // each data line followed by a line break
+    bool after_cr_ = false;
+};
+
+struct Transfer {
+    CURL* curl = nullptr;
+    HttpResponse response = {};
+    SseParser* events = nullptr;  // null for post_json
+    std::stop_token stop = {};
+    bool stopped_by_callback = false;
+};
+
+inline bool is_event_stream(CURL* curl) {
+    long status = 0;
+    const char* type = nullptr;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &type);
+    constexpr std::string_view expected = "text/event-stream";
+    return status / 100 == 2 && type && curl_strnequal(type, expected.data(), expected.size());
+}
+
+// Called by libcurl for each received chunk. Returning anything but the size ends the transfer.
+inline std::size_t on_write(char* bytes, std::size_t, std::size_t size, void* user) noexcept {
+    auto& transfer = *static_cast<Transfer*>(user);
+    if (transfer.events && is_event_stream(transfer.curl)) {
+        transfer.stopped_by_callback = !transfer.events->feed({bytes, size});
+        return transfer.stopped_by_callback ? CURL_WRITEFUNC_ERROR : size;
+    }
+    transfer.response.body.append(bytes, size);
+    return size;
+}
+
+// Called by libcurl about once a second, even when nothing arrives. Returning non-zero ends the transfer.
+inline int on_progress(void* user, curl_off_t, curl_off_t, curl_off_t, curl_off_t) noexcept {
+    return static_cast<Transfer*>(user)->stop.stop_requested();
+}
+
+inline std::expected<HttpResponse, std::string> post(const std::string& url, const std::string& body,
+                                                     const Options& options, SseParser* events) {
+    static const CURLcode global = curl_global_init(CURL_GLOBAL_DEFAULT);  // once, on the first request
+    const std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
+    if (global != CURLE_OK || !handle) return std::unexpected("cannot initialize libcurl");
+    CURL* curl = handle.get();
+
+    // "Expect:" turns off waiting for "100 Continue" before sending a large body
+    std::vector<std::string> lines = {"Content-Type: application/json", "Expect:"};
+    if (events) lines.push_back("Accept: text/event-stream");
+    for (const auto& [name, value] : options.headers) {
+        lines.push_back(name + ": " + value);
+        if (lines.back().find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos)
+            return std::unexpected("header contains a line break or a null character");
+    }
+    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(nullptr, curl_slist_free_all);
+    for (const std::string& line : lines) {
+        curl_slist* head = curl_slist_append(headers.get(), line.c_str());
+        if (!head) return std::unexpected("out of memory");
+        headers.release();
+        headers.reset(head);
+    }
+
+    Transfer transfer{.curl = curl, .events = events, .stop = options.stop};
+    char error[CURL_ERROR_SIZE] = "";
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &on_write);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &transfer);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, &on_progress);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &transfer);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, static_cast<long>(options.connect_timeout.count()));
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);  // bytes per second
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, static_cast<long>(options.idle_timeout.count()));
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);  // signals are not safe with threads
+
+    const CURLcode code = curl_easy_perform(curl);
+    if (code == CURLE_ABORTED_BY_CALLBACK) return std::unexpected("stopped");
+    if (code != CURLE_OK && !transfer.stopped_by_callback)
+        return std::unexpected(error[0] ? error : curl_easy_strerror(code));
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &transfer.response.status);
+    return std::move(transfer.response);
+}
+
+}  // namespace detail
+
+// Sends JSON text and waits for the whole response
+inline std::expected<HttpResponse, std::string> post_json(const std::string& url, const std::string& body,
+                                                          const Options& options = {}) {
+    return detail::post(url, body, options, nullptr);
+}
+
+// Sends JSON text and calls on_data for each event as it arrives. Stopping from on_data is not an error.
+// The body stays empty, unless the response is not an event stream, as with an HTTP error.
+inline std::expected<HttpResponse, std::string> post_sse_stream(const std::string& url, const std::string& body,
+                                                                OnData on_data, const Options& options = {}) {
+    detail::SseParser events(std::move(on_data));
+    return detail::post(url, body, options, &events);
+}
+
+}  // namespace nhttp

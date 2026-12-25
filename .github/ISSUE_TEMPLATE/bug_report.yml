@@ -1,0 +1,33 @@
+name: Bug report
+description: Something does not compile, crashes, or gives a wrong result
+labels: [bug]
+body:
+  - type: textarea
+    id: code
+    attributes:
+      label: Code to reproduce
+      description: The smallest program that shows the problem, with the response of the server if it matters. Remove API keys
+      render: cpp
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual result
+      description: Include the full compiler error if it does not compile
+    validations:
+      required: true
+  - type: input
+    id: compiler
+    attributes:
+      label: Compiler and libcurl
+      description: First line of `g++ --version`, and the version of libcurl (`curl-config --version`)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: nhttp version
+      description: Tag or commit
+    validations:
+      required: true
