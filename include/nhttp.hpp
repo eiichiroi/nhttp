@@ -60,9 +60,9 @@ struct HttpResponse {
 struct Options {
     Headers headers = {};
     std::chrono::seconds connect_timeout{30};
-    std::chrono::seconds idle_timeout{300};   // longest time without receiving anything, 0 for no limit
+    std::chrono::seconds idle_timeout{300};   // longest time without any transfer, 0 for no limit
     std::chrono::seconds total_timeout{0};    // longest time for all of it, redirects included, 0 for no limit
-    int max_redirects = 0;                    // most redirects to follow, only for GET and HEAD
+    int max_redirects = 0;                    // most redirects to follow, only for GET and HEAD without a body
     std::size_t max_size = 64 * 1024 * 1024;  // most bytes in a body, or in one event of a stream, 0 for no limit
     std::stop_token stop = {};                // ends the request with an error, within about a second
 };
@@ -177,7 +177,7 @@ inline std::expected<HttpResponse, std::string> send_once(CURL* curl, const std:
         lines.push_back("Content-Type:" + (content_type.empty() ? "" : " " + content_type));
     if (receiver.events) lines.push_back("Accept: text/event-stream");
     for (const auto& [name, value] : options.headers) {
-        lines.push_back(name + ": " + value);
+        lines.push_back(value.empty() ? name + ";" : name + ": " + value);  // libcurl sends "name;" with an empty value
         if (lines.back().find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos)
             return std::unexpected("header contains a line break or a null character");
     }
@@ -261,7 +261,9 @@ inline std::expected<HttpResponse, std::string> send(CURL* curl, const std::stri
     const std::chrono::seconds total_timeout = options.total_timeout;
     for (int followed = 0;; ++followed) {
         auto response = send_once(curl, method, url, body, content_type, options, receiver);
-        if (!response || options.max_redirects <= 0 || (method != "GET" && method != "HEAD")) return response;
+        // A body is not sent to another place, just like the API keys
+        const bool can_follow = (method == "GET" || method == "HEAD") && body.empty();
+        if (!response || options.max_redirects <= 0 || !can_follow) return response;
         const long status = response->status;
         const auto location = response->header("Location");
         const bool redirect = status == 301 || status == 302 || status == 303 || status == 307 || status == 308;

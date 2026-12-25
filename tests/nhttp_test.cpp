@@ -257,7 +257,9 @@ std::string sent_by(Send send) {
 }
 
 TEST(Request, Get) {
-    const std::string request = sent_by([](auto& url) { return nhttp::get(url, {.headers = {{"X-Key", "k"}}}); });
+    const std::string request =
+        sent_by([](auto& url) { return nhttp::get(url, {.headers = {{"X-Key", "k"}, {"X-Empty", ""}}}); });
+    EXPECT_TRUE(request.contains("\r\nX-Empty:\r\n")) << request;
     EXPECT_TRUE(request.starts_with("GET /v1 HTTP/1.1\r\n")) << request;
     EXPECT_TRUE(request.contains("\r\nX-Key: k\r\n")) << request;
     EXPECT_FALSE(request.contains("Content-")) << request;
@@ -319,6 +321,8 @@ TEST(Redirect, OnlyFollowedForGetAndHeadWhenAsked) {
     for (const std::string method : {"POST", "PUT", "DELETE"})
         EXPECT_EQ(nhttp::request(method, server.url, "", {.max_redirects = 5}).value_or(nhttp::HttpResponse{}).status,
                   302);
+    EXPECT_EQ(nhttp::request("GET", server.url, "{}", {.max_redirects = 5}).value_or(nhttp::HttpResponse{}).status,
+              302);
     for (const std::string method : {"GET", "HEAD"}) {
         const auto response = nhttp::request(method, server.url, "", {.max_redirects = 5});
         ASSERT_FALSE(response);
