@@ -11,7 +11,7 @@
 //
 // The first four return std::expected<HttpResponse, std::string>.
 //
-// Requires libcurl 7.85 or later. Compile with -std=c++26 and link with -lcurl
+// Requires libcurl 7.85 or later. Compile with -std=c++23 and link with -lcurl
 //
 // Conventions:
 //   - The error string is for failures without a complete response, such as a refused connection.
@@ -206,8 +206,11 @@ inline std::expected<HttpResponse, std::string> send(const std::string& method, 
         return std::unexpected(error[0] ? error : curl_easy_strerror(code));
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &transfer.response.status);
     curl_header* header = nullptr;
-    while ((header = curl_easy_nextheader(curl, CURLH_HEADER, -1, header)))
-        transfer.response.headers.emplace_back(header->name, header->value);
+    while ((header = curl_easy_nextheader(curl, CURLH_HEADER, -1, header))) {
+        std::string value = header->value;
+        if (value == "\r") value.clear();  // libcurl 8.5 gives this for an empty value
+        transfer.response.headers.emplace_back(header->name, std::move(value));
+    }
     return std::move(transfer.response);
 }
 

@@ -2,20 +2,19 @@ cmake_minimum_required(VERSION 3.25)
 project(nhttp VERSION 0.1.0 LANGUAGES CXX)
 include(GNUInstallDirs)
 
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
-  message(FATAL_ERROR "nhttp needs GCC 16 or later, found ${CMAKE_CXX_COMPILER_VERSION}. "
-                      "Select another compiler with -DCMAKE_CXX_COMPILER=g++-16")
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13)
+  message(FATAL_ERROR "nhttp needs GCC 13 or later, found ${CMAKE_CXX_COMPILER_VERSION}. "
+                      "Select another compiler with -DCMAKE_CXX_COMPILER=g++-13")
 endif()
 
 find_package(CURL 7.85 REQUIRED)
 
-# Header-only: linking to nhttp::nhttp sets the include path and the compiler flag, and links libcurl.
+# Header-only: linking to nhttp::nhttp sets the include path, asks for C++23 or later, and links libcurl.
 add_library(nhttp INTERFACE)
 add_library(nhttp::nhttp ALIAS nhttp)
 target_include_directories(nhttp INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
                                            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-# -std is passed directly because older CMake versions do not know cxx_std_26 for GCC.
-target_compile_options(nhttp INTERFACE -std=c++26)
+target_compile_features(nhttp INTERFACE cxx_std_23)
 target_link_libraries(nhttp INTERFACE CURL::libcurl)
 
 # "cmake --install" puts the header and the files for find_package(nhttp) in place.

@@ -2,11 +2,11 @@
 
 [English](README.md) | 日本語
 
-次の C++ のための、ごく小さな(nano)HTTP / Server-Sent Events クライアントです。libcurl を土台に、ヘッダ 1 つで動きます。
+モダンな C++ のための、ごく小さな(nano)HTTP / Server-Sent Events クライアントです。libcurl を土台に、ヘッダ 1 つで動きます。
 
 任意のメソッドでリクエストを送り、応答をまとめて受け取れます。LLM の API が回答を送るときに使う Server-Sent Events のストリームも受け取れます。それ以外は最小限に抑え、ヘッダを上から下まで読めるようにしています。
 
-> **C++26、GCC 16 以降、libcurl 7.85 以降が前提です。** `-std=c++26` を付けてコンパイルし、`-lcurl` でリンクします。
+> **C++23、GCC 13 以降、libcurl 7.85 以降が前提です。** `-std=c++23` 以降を付けてコンパイルし、`-lcurl` でリンクします。
 
 ## 設計方針
 
@@ -30,6 +30,8 @@ Cookie、multipart のアップロード、WebSocket、再試行、接続の再�
 | `nhttp::post_sse_stream(url, body, on_data, options)` | イベントが届くたびに `on_data` を呼ぶ |
 
 `nhttp::url_encode(text)` は、文字列を URL に入れられる形にします。それ以外の関数は、いずれも `std::expected<nhttp::HttpResponse, std::string>` を返します。
+
+例では、出力に GCC 14 以降の `std::println` を使っています。ライブラリ自体は使っていません。
 
 ### 通常の応答
 
@@ -128,15 +130,16 @@ source.request_stop();    // the request ends within about a second
 ### 制限
 
 - リクエストごとに新しく接続します。
+- Clang では GCC の標準ライブラリが必要です。Clang のものには `std::move_only_function` がないためです。Clang 23 での動作は手元で確認したもので、CI では確認していません。
 - ストリームは圧縮なしで受け取ります。
 - サーバーが途中で接続を閉じてストリームが終わった場合、正常な終了と区別できないことがあります。`[DONE]` など、使う API の最後のイベントが届いたかを確認してください。
 
 ## ビルドとテスト
 
-GCC 16 以降、CMake 3.25 以降、libcurl の開発用ファイル(Debian と Ubuntu では `libcurl4-openssl-dev`)が必要です。
+GCC 13 以降、CMake 3.25 以降、libcurl の開発用ファイル(Debian と Ubuntu では `libcurl4-openssl-dev`)が必要です。
 
 ```sh
-cmake -B build -DCMAKE_CXX_COMPILER=g++-16
+cmake -B build -DCMAKE_CXX_COMPILER=g++-13
 cmake --build build
 ctest --test-dir build -j4 --output-on-failure
 ```
@@ -164,11 +167,11 @@ target_link_libraries(my_app PRIVATE nhttp::nhttp)
 インストールするには、このリポジトリで次を実行します。
 
 ```sh
-cmake -B build -DCMAKE_CXX_COMPILER=g++-16 -DNHTTP_BUILD_TESTS=OFF
+cmake -B build -DCMAKE_CXX_COMPILER=g++-13 -DNHTTP_BUILD_TESTS=OFF
 cmake --install build --prefix ~/.local  # then pass -DCMAKE_PREFIX_PATH=$HOME/.local to your project
 ```
 
-単一ヘッダなので、`include/nhttp.hpp` をコピーし、`-std=c++26` を付けてコンパイルして `-lcurl` でリンクする方法でも使えます。
+単一ヘッダなので、`include/nhttp.hpp` をコピーし、`-std=c++23` を付けてコンパイルして `-lcurl` でリンクする方法でも使えます。
 
 ## ライセンス
 

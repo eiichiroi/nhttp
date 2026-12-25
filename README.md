@@ -2,12 +2,13 @@
 
 English | [日本語](README.ja.md)
 
-A nano-sized HTTP and Server-Sent Events client for the next C++, in a single header on top of libcurl.
+A nano-sized HTTP and Server-Sent Events client for modern C++, in a single header on top of libcurl.
 
 Send a request with any method, and read the response at once. Or stream it as Server-Sent Events, which is how LLM APIs
 send their answers. Everything else is kept to a minimum, so that the header can be read from top to bottom.
 
-> **Requires C++26, GCC 16 or later, and libcurl 7.85 or later.** Compile with `-std=c++26` and link with `-lcurl`.
+> **Requires C++23, GCC 13 or later, and libcurl 7.85 or later.** Compile with `-std=c++23` or later and link with
+> `-lcurl`.
 
 ## Design
 
@@ -31,6 +32,8 @@ Cookies, multipart uploads, WebSocket, retries and connection reuse are left out
 | `nhttp::post_sse_stream(url, body, on_data, options)` | Calls `on_data` for each event as it arrives |
 
 `nhttp::url_encode(text)` prepares text for a URL. All the others return a `std::expected<nhttp::HttpResponse, std::string>`.
+
+The examples print with `std::println`, which needs GCC 14 or later. The library itself does not use it.
 
 ### Plain response
 
@@ -137,17 +140,19 @@ are decompressed, and the limit counts the decompressed bytes.
 ### Limitations
 
 - Each request opens a new connection.
+- Clang needs the standard library of GCC, because its own does not have `std::move_only_function`. Clang 23 is tested by
+  hand, not in CI.
 - Streams are not compressed.
 - A server that ends a stream early by closing the connection cannot always be told from a normal end. Check for the last
   event of your API, such as `[DONE]`.
 
 ## Build and test
 
-Requires GCC 16 or later, CMake 3.25 or later and the development files of libcurl (`libcurl4-openssl-dev` on Debian and
+Requires GCC 13 or later, CMake 3.25 or later and the development files of libcurl (`libcurl4-openssl-dev` on Debian and
 Ubuntu).
 
 ```sh
-cmake -B build -DCMAKE_CXX_COMPILER=g++-16
+cmake -B build -DCMAKE_CXX_COMPILER=g++-13
 cmake --build build
 ctest --test-dir build -j4 --output-on-failure
 ```
@@ -177,11 +182,11 @@ target_link_libraries(my_app PRIVATE nhttp::nhttp)
 To install it, run these in this repository:
 
 ```sh
-cmake -B build -DCMAKE_CXX_COMPILER=g++-16 -DNHTTP_BUILD_TESTS=OFF
+cmake -B build -DCMAKE_CXX_COMPILER=g++-13 -DNHTTP_BUILD_TESTS=OFF
 cmake --install build --prefix ~/.local  # then pass -DCMAKE_PREFIX_PATH=$HOME/.local to your project
 ```
 
-The library is a single header, so copying `include/nhttp.hpp`, compiling with `-std=c++26` and linking with `-lcurl` works
+The library is a single header, so copying `include/nhttp.hpp`, compiling with `-std=c++23` and linking with `-lcurl` works
 too.
 
 ## License
