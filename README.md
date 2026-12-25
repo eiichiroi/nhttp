@@ -4,8 +4,8 @@ English | [日本語](README.ja.md)
 
 A nano-sized HTTP and Server-Sent Events client for the next C++, in a single header on top of libcurl.
 
-It does what an LLM API and the tools around it need: send a request and read the response, either at once or as a stream.
-Everything else is left out, so that the header can be read from top to bottom.
+Send a request with any method, and read the response at once. Or stream it as Server-Sent Events, which is how LLM APIs
+send their answers. Everything else is kept to a minimum, so that the header can be read from top to bottom.
 
 > **Requires C++26, GCC 16 or later, and libcurl 7.85 or later.** Compile with `-std=c++26` and link with `-lcurl`.
 
