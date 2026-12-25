@@ -20,7 +20,7 @@ send their answers. Everything else is kept to a minimum, so that the header can
 | Errors | `std::expected` only, no exceptions |
 | Threads | Requests block. Run them on a worker thread, and stop them from another one |
 
-Cookies, multipart uploads, WebSocket, retries and connection reuse are left out on purpose.
+Cookies, multipart uploads, WebSocket and retries are left out on purpose.
 
 ## Usage
 
@@ -126,6 +126,22 @@ if (!response || response->status != 200 || !file.flush()) std::println("downloa
 Pieces can end anywhere, even in the middle of a character. As with events, only a 2xx response is passed on, and the text of
 an error is in `body`.
 
+### Several requests to the same server
+
+A `Client` has the same functions, and keeps the connection open for the next request. This saves connecting again, which
+takes most of the time of a short HTTPS request.
+
+```cpp
+nhttp::Client client;
+const auto first = client.post_json(url, body);     // connects
+const auto second = client.post_json(url, body);    // uses the same connection
+```
+
+- Only the connection is kept. Options and headers are given to each request.
+- Use a client from one thread at a time, and not inside its own `on_data`. It can be moved, but not copied.
+- After a request that was stopped or failed, the next one connects again if it has to.
+- If the server closes a kept connection just as a request is sent, libcurl sends the request again on a new connection.
+
 ### Stop from another thread
 
 `on_data` only runs when something arrives. To interrupt a request while the server is silent, pass a `std::stop_token`:
@@ -159,7 +175,7 @@ are decompressed, and the limit counts the decompressed bytes.
 
 ### Limitations
 
-- Each request opens a new connection.
+- `nhttp::get` and the other free functions open a new connection for each request. Use a `Client` to keep it.
 - Clang needs the standard library of GCC, because its own does not have `std::move_only_function`. Clang 23 is tested by
   hand, not in CI.
 - Server-Sent Events are not compressed.
