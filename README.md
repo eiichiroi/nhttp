@@ -1,3 +1,150 @@
 # nhttp
 
+English | [日本語](README.ja.md)
+
 A nano-sized HTTP and Server-Sent Events client for the next C++, in a single header on top of libcurl.
+
+It does the two things an LLM API needs: send JSON and read the response, either at once or as a stream. Everything else
+is left out, so that the header can be read from top to bottom.
+
+> **Requires C++26, GCC 16 or later, and libcurl 7.85 or later.** Compile with `-std=c++26` and link with `-lcurl`.
+
+## Design
+
+| Area | Choice |
+| --- | --- |
+| Transport | Left to libcurl, including TLS, certificates, HTTP/2 and proxies |
+| Scope | POST of JSON text, with a plain or a streamed (SSE) response |
+| JSON | Text in, text out. Use any JSON library, such as [njson](https://github.com/eiichiroi/njson) |
+| Errors | `std::expected` only, no exceptions |
+| Threads | Requests block. Run them on a worker thread, and stop them from another one |
+
+Other methods, cookies, uploads, WebSocket, retries and connection reuse are left out on purpose.
+
+## Usage
+
+| Function | Response |
+| --- | --- |
+| `nhttp::post_json(url, body, options)` | Waits for all of it |
+| `nhttp::post_sse_stream(url, body, on_data, options)` | Calls `on_data` for each event as it arrives |
+
+Both return a `std::expected<nhttp::HttpResponse, std::string>`.
+
+### Plain response
+
+```cpp
+#include "nhttp.hpp"
+
+const auto response = nhttp::post_json("https://api.example.com/v1/chat", R"({"q": "Hello"})",
+                                       {.headers = {{"Authorization", "Bearer " + api_key}}});
+if (!response) {
+    std::println("failed: {}", response.error());    // no complete response, such as a refused connection
+} else if (response->status != 200) {
+    std::println("HTTP {}: {}", response->status, response->body);
+} else {
+    std::println("{}", response->body);
+}
+```
+
+An HTTP error such as 429 is a response, not a `std::unexpected`, because its body usually says what went wrong.
+
+### Streamed response
+
+```cpp
+const auto response = nhttp::post_sse_stream("https://api.example.com/v1/chat", R"({"stream": true})",
+    [](std::string_view data) {
+        if (data == "[DONE]") return false;    // stop receiving
+        std::println("{}", data);
+        return true;
+    });
+```
+
+- `on_data` gets the text after `data:`, once per event. If an event has several `data:` lines, they are joined with line
+  breaks. The other fields (`event`, `id`, `retry`) and comments are skipped.
+- Returning `false` closes the connection at once. The result is still a response, not an error.
+- If the response is not an event stream, as with an HTTP error, `on_data` is not called and the text is in `body`. An
+  event stream has a 2xx status and the type `text/event-stream`.
+- `on_data` must not throw. An exception ends the program.
+
+### Stop from another thread
+
+`on_data` only runs when something arrives. To interrupt a request while the server is silent, pass a `std::stop_token`:
+
+```cpp
+std::stop_source source;
+std::jthread worker([&] {
+    const auto response = nhttp::post_json(url, body, {.stop = source.get_token()});
+    if (!response) std::println("{}", response.error());    // stopped
+});
+source.request_stop();    // the request ends within about a second
+```
+
+### Options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `headers` | none | Sent in addition to `Content-Type: application/json` |
+| `connect_timeout` | 30 seconds | Longest time to connect |
+| `idle_timeout` | 300 seconds | Longest time without receiving anything, `0s` for no limit |
+| `stop` | none | Ends the request from another thread |
+
+There is no limit on the total time, because a streamed answer can take long.
+
+### Limitations
+
+- Each request opens a new connection.
+- Redirects are not followed, so that API keys in the headers never go to another host.
+- The size of a response is not limited.
+- A server that ends a stream early by closing the connection cannot always be told from a normal end. Check for the last
+  event of your API, such as `[DONE]`.
+
+## Build and test
+
+Requires GCC 16 or later, CMake 3.25 or later and the development files of libcurl (`libcurl4-openssl-dev` on Debian and
+Ubuntu).
+
+```sh
+cmake -B build -DCMAKE_CXX_COMPILER=g++-16
+cmake --build build
+ctest --test-dir build -j4 --output-on-failure
+```
+
+The tests talk to a small server inside the test program, so they need no network. They use
+[GoogleTest](https://github.com/google/googletest). An installed one is used if CMake finds it, and it is downloaded
+otherwise. To run some of the tests, use `build/nhttp_test --gtest_filter='PostSseStream.*'`.
+
+## Format
+
+Run clang-format 18 or later before committing. The style is in `.clang-format`.
+
+```sh
+cmake --build build -t format        # format the sources
+cmake --build build -t format-check  # only check, fails if anything needs formatting
+```
+
+These targets exist when clang-format is found while configuring.
+
+## Use from another CMake project
+
+```cmake
+add_subdirectory(nhttp)  # or find_package(nhttp 0.1 REQUIRED) after installing it
+target_link_libraries(my_app PRIVATE nhttp::nhttp)
+```
+
+To install it, run these in this repository:
+
+```sh
+cmake -B build -DCMAKE_CXX_COMPILER=g++-16 -DNHTTP_BUILD_TESTS=OFF
+cmake --install build --prefix ~/.local  # then pass -DCMAKE_PREFIX_PATH=$HOME/.local to your project
+```
+
+The library is a single header, so copying `include/nhttp.hpp`, compiling with `-std=c++26` and linking with `-lcurl` works
+too.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+---
+
+*The n is for next, and for nano.*
