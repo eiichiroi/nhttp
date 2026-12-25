@@ -589,6 +589,92 @@ TEST(RequestSseStream, WorksWithGet) {
     EXPECT_TRUE(request.contains("\r\nAccept: text/event-stream\r\n")) << request;
 }
 
+// ── Client ──
+const std::string ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+TEST(Client, ReusesTheConnection) {
+    std::vector<std::string> requests;
+    int connections = 0;
+    Server server([&](Connection& c) {
+        ++connections;
+        for (std::string request; !(request = c.read_request()).empty();) {
+            requests.push_back(request);
+            c.send(ok);
+        }
+    });
+    {
+        nhttp::Client client;
+        EXPECT_EQ(
+            client.post_json(server.url, "{}", {.headers = {{"X-Key", "k"}}}).value_or(nhttp::HttpResponse{}).body,
+            "ok");
+        EXPECT_EQ(client.get(server.url).value_or(nhttp::HttpResponse{}).body, "ok");
+        EXPECT_EQ(client.request("HEAD", server.url).value_or(nhttp::HttpResponse{}).body, "");
+    }
+    server.join();
+    EXPECT_EQ(connections, 1);
+    ASSERT_EQ(requests.size(), 3);
+    // Nothing of the first request is left in the second one
+    EXPECT_TRUE(requests[1].starts_with("GET ")) << requests[1];
+    EXPECT_TRUE(requests[1].ends_with("\r\n\r\n")) << requests[1];
+    EXPECT_FALSE(requests[1].contains("X-Key")) << requests[1];
+    EXPECT_FALSE(requests[1].contains("Content-")) << requests[1];
+}
+
+TEST(Client, ConnectsAgainWhenTheServerHasClosed) {
+    int connections = 0;
+    Server server([&](Connection& c) {
+        ++connections;
+        c.read_request();
+        c.send(ok);
+    });
+    nhttp::Client client;
+    for (int i = 0; i < 3; ++i) {
+        const auto response = client.post_json(server.url, "{}");
+        ASSERT_TRUE(response) << response.error();
+        EXPECT_EQ(response->body, "ok");
+    }
+    server.join();
+    EXPECT_EQ(connections, 3);
+}
+
+TEST(Client, WorksAfterFailuresAndStops) {
+    int connections = 0;
+    Server server([&](Connection& c) {
+        c.read_request();
+        if (++connections == 1) {
+            c.send(sse_head + "data: 1\n\n");
+            c.wait_for_close();
+        } else {
+            c.send(ok);
+        }
+    });
+    nhttp::Client client;
+    EXPECT_FALSE(client.get("file:///"));
+    EXPECT_TRUE(client.post_sse_stream(server.url, "{}", [](std::string_view) { return false; }));
+    std::stop_source source;
+    source.request_stop();
+    EXPECT_FALSE(client.get("http://127.0.0.1:1/", {.stop = source.get_token()}));
+    EXPECT_EQ(client.get(server.url).value_or(nhttp::HttpResponse{}).body, "ok");
+}
+
+TEST(Client, IsNotAvailableInsideItsOwnCallbackOrAfterAMove) {
+    Server server(reply("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"));
+    nhttp::Client client;
+    std::string error;
+    const auto response = client.request_stream("GET", server.url, "", [&](std::string_view) {
+        error = client.get(server.url).error_or("");
+        return true;
+    });
+    EXPECT_TRUE(response);
+    EXPECT_EQ(error, "client is in use, was moved from or could not be initialized");
+
+    nhttp::Client moved = std::move(client);
+    EXPECT_FALSE(client.get(server.url));
+    EXPECT_TRUE(moved.get(server.url));
+    client = std::move(moved);
+    EXPECT_TRUE(client.get(server.url));
+}
+
 // ── Event format ──
 Events parse(std::string_view text, std::size_t chunk_size) {
     Events events;

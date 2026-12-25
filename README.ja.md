@@ -18,7 +18,7 @@
 | エラー処理 | `std::expected` のみ。例外なし |
 | スレッド | リクエストは完了まで戻りません。ワーカースレッドで実行し、別のスレッドから中断します |
 
-Cookie、multipart のアップロード、WebSocket、再試行、接続の再利用には、あえて対応していません。
+Cookie、multipart のアップロード、WebSocket、再試行には、あえて対応していません。
 
 ## 使い方
 
@@ -117,6 +117,21 @@ if (!response || response->status != 200 || !file.flush()) std::println("downloa
 
 区切りの位置は決まっておらず、文字の途中で分かれることもあります。イベントと同じく、渡すのは 2xx の応答だけで、エラーの内容は `body` に入ります。
 
+### 同じサーバーに何度も送る
+
+`Client` には同じ関数があり、次のリクエストのために接続を開いたままにします。短い HTTPS リクエストでは、時間の大半を占める接続の手間を省けます。
+
+```cpp
+nhttp::Client client;
+const auto first = client.post_json(url, body);     // connects
+const auto second = client.post_json(url, body);    // uses the same connection
+```
+
+- 引き継ぐのは接続だけです。オプションとヘッダは、リクエストごとに渡します。
+- 1 つの `Client` を同時に使えるのは 1 つのスレッドだけです。自分の `on_data` の中でも使えません。ムーブはできますが、コピーはできません。
+- 中断や失敗のあとは、必要なら次のリクエストでつなぎ直します。
+- 開いたままの接続を、送信と同時にサーバーが閉じた場合は、libcurl が新しい接続でリクエストを送り直します。
+
 ### 別のスレッドから中断する
 
 `on_data` が呼ばれるのは、何かが届いたときだけです。サーバーが黙っている間にも中断できるようにするには、`std::stop_token` を渡します。
@@ -148,7 +163,7 @@ source.request_stop();    // the request ends within about a second
 
 ### 制限
 
-- リクエストごとに新しく接続します。
+- `nhttp::get` などの関数は、リクエストごとに新しく接続します。接続を保つには `Client` を使います。
 - Clang では GCC の標準ライブラリが必要です。Clang のものには `std::move_only_function` がないためです。Clang 23 での動作は手元で確認したもので、CI では確認していません。
 - Server-Sent Events は圧縮なしで受け取ります。
 - サーバーが途中で接続を閉じてストリームが終わった場合、正常な終了と区別できないことがあります。`[DONE]` など、使う API の最後のイベントが届いたかを確認してください。
