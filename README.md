@@ -4,8 +4,8 @@ English | [日本語](README.ja.md)
 
 A nano-sized HTTP and Server-Sent Events client for the next C++, in a single header on top of libcurl.
 
-It does the two things an LLM API needs: send JSON and read the response, either at once or as a stream. Everything else
-is left out, so that the header can be read from top to bottom.
+Send a request with any method, and read the response at once. Or stream it as Server-Sent Events, which is how LLM APIs
+send their answers. Everything else is kept to a minimum, so that the header can be read from top to bottom.
 
 > **Requires C++26, GCC 16 or later, and libcurl 7.85 or later.** Compile with `-std=c++26` and link with `-lcurl`.
 
@@ -14,21 +14,23 @@ is left out, so that the header can be read from top to bottom.
 | Area | Choice |
 | --- | --- |
 | Transport | Left to libcurl, including TLS, certificates, HTTP/2 and proxies |
-| Scope | POST of JSON text, with a plain or a streamed (SSE) response |
+| Scope | Any method with a plain response, and POST of JSON text with a streamed (SSE) response |
 | JSON | Text in, text out. Use any JSON library, such as [njson](https://github.com/eiichiroi/njson) |
 | Errors | `std::expected` only, no exceptions |
 | Threads | Requests block. Run them on a worker thread, and stop them from another one |
 
-Other methods, cookies, uploads, WebSocket, retries and connection reuse are left out on purpose.
+Cookies, multipart uploads, WebSocket, retries and connection reuse are left out on purpose.
 
 ## Usage
 
 | Function | Response |
 | --- | --- |
+| `nhttp::get(url, options)` | Waits for all of it |
+| `nhttp::request(method, url, body, options)` | Waits for all of it |
 | `nhttp::post_json(url, body, options)` | Waits for all of it |
 | `nhttp::post_sse_stream(url, body, on_data, options)` | Calls `on_data` for each event as it arrives |
 
-Both return a `std::expected<nhttp::HttpResponse, std::string>`.
+All of them return a `std::expected<nhttp::HttpResponse, std::string>`.
 
 ### Plain response
 
@@ -47,6 +49,29 @@ if (!response) {
 ```
 
 An HTTP error such as 429 is a response, not a `std::unexpected`, because its body usually says what went wrong.
+
+### Other methods
+
+```cpp
+const auto page = nhttp::get("https://example.com/", {.max_size = 1'000'000});
+const auto deleted = nhttp::request("DELETE", "https://api.example.com/v1/files/7");
+const auto saved = nhttp::request("PUT", "https://api.example.com/v1/notes/7", "Hello",
+                                  {.headers = {{"Content-Type", "text/plain"}}});
+```
+
+`request` does not assume a format, so set the `Content-Type` of a body in `headers`. `post_json` and `post_sse_stream` send
+`application/json`, which `headers` can replace. Methods are written in upper case.
+
+### Response headers
+
+```cpp
+if (response && response->status == 429) {
+    std::println("retry after {} seconds", response->header("retry-after").value_or("?"));
+}
+```
+
+`header` ignores upper and lower case, and returns `std::nullopt` if the header is missing. If a header appears several
+times, it returns the first one, and all of them are in `response->headers`. The returned view points into the response.
 
 ### Streamed response
 
@@ -83,18 +108,21 @@ source.request_stop();    // the request ends within about a second
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `headers` | none | Sent in addition to `Content-Type: application/json` |
+| `headers` | none | Sent with the request, as pairs of a name and a value |
 | `connect_timeout` | 30 seconds | Longest time to connect |
 | `idle_timeout` | 300 seconds | Longest time without receiving anything, `0s` for no limit |
+| `max_size` | 64 MiB | Most bytes in a body, or in one event of a stream, `0` for no limit |
 | `stop` | none | Ends the request from another thread |
 
-There is no limit on the total time, because a streamed answer can take long.
+In `{.max_size = ..., .stop = ...}`, C++ requires the options in this order.
+
+There is no limit on the total time, because a streamed answer can take long. For the same reason, `max_size`
+does not limit a stream as a whole. A response that is too large is an error.
 
 ### Limitations
 
 - Each request opens a new connection.
 - Redirects are not followed, so that API keys in the headers never go to another host.
-- The size of a response is not limited.
 - A server that ends a stream early by closing the connection cannot always be told from a normal end. Check for the last
   event of your API, such as `[DONE]`.
 
