@@ -47,11 +47,11 @@ The examples print with `std::println`, which needs GCC 14 or later. The library
 const auto response = nhttp::post_json("https://api.example.com/v1/chat", R"({"q": "Hello"})",
                                        {.headers = {{"Authorization", "Bearer " + api_key}}});
 if (!response) {
-    std::println("failed: {}", response.error().message);    // no complete response, such as a refused connection
+  std::println("failed: {}", response.error().message);  // no complete response, such as a refused connection
 } else if (response->status != 200) {
-    std::println("HTTP {}: {}", response->status, response->body);
+  std::println("HTTP {}: {}", response->status, response->body);
 } else {
-    std::println("{}", response->body);
+  std::println("{}", response->body);
 }
 ```
 
@@ -63,11 +63,14 @@ An `Error` has a `kind` for the program and a `message` for people.
 
 ```cpp
 if (!response) {
-    switch (response.error().kind) {
-        case nhttp::ErrorKind::connection: break;    // nothing was sent, so sending it again is safe
-        case nhttp::ErrorKind::stopped: return;      // asked for with a std::stop_token
-        default: std::println("failed: {}", response.error().message);
-    }
+  switch (response.error().kind) {
+    case nhttp::ErrorKind::connection:
+      break;  // nothing was sent, so sending it again is safe
+    case nhttp::ErrorKind::stopped:
+      return;  // asked for with a std::stop_token
+    default:
+      std::println("failed: {}", response.error().message);
+  }
 }
 ```
 
@@ -88,8 +91,8 @@ if (!response) {
 ```cpp
 const auto page = nhttp::get("https://example.com/", {.max_size = 1'000'000});
 const auto deleted = nhttp::request("DELETE", "https://api.example.com/v1/files/7");
-const auto saved = nhttp::request("PUT", "https://api.example.com/v1/notes/7", "Hello",
-                                  {.headers = {{"Content-Type", "text/plain"}}});
+const auto saved =
+    nhttp::request("PUT", "https://api.example.com/v1/notes/7", "Hello", {.headers = {{"Content-Type", "text/plain"}}});
 ```
 
 `request` does not assume a format, so set the `Content-Type` of a body in `headers`. `post_json` and `post_sse_stream` send
@@ -98,7 +101,7 @@ const auto saved = nhttp::request("PUT", "https://api.example.com/v1/notes/7", "
 ### URLs and redirects
 
 ```cpp
-const std::string url = "https://example.com/search?q=" + nhttp::url_encode("C++ & SSE");    // q=C%2B%2B%20%26%20SSE
+const std::string url = "https://example.com/search?q=" + nhttp::url_encode("C++ & SSE");  // q=C%2B%2B%20%26%20SSE
 const auto page = nhttp::get(url, {.max_redirects = 5});
 ```
 
@@ -113,7 +116,7 @@ API keys stay with the server they are meant for. More redirects than `max_redir
 
 ```cpp
 if (response && response->status == 429) {
-    std::println("retry after {} seconds", response->header("retry-after").value_or("?"));
+  std::println("retry after {} seconds", response->header("retry-after").value_or("?"));
 }
 ```
 
@@ -123,11 +126,11 @@ times, it returns the first one, and all of them are in `response->headers`. The
 ### Streamed response
 
 ```cpp
-const auto response = nhttp::post_sse_stream("https://api.example.com/v1/chat", R"({"stream": true})",
-    [](const nhttp::Event& event) {
-        if (event.data == "[DONE]") return false;    // stop receiving
-        std::println("{}", event.data);
-        return true;
+const auto response =
+    nhttp::post_sse_stream("https://api.example.com/v1/chat", R"({"stream": true})", [](const nhttp::Event& event) {
+      if (event.data == "[DONE]") return false;  // stop receiving
+      std::println("{}", event.data);
+      return true;
     });
 ```
 
@@ -149,7 +152,7 @@ const auto response = nhttp::post_sse_stream("https://api.example.com/v1/chat", 
 ```cpp
 std::ofstream file("data.zip", std::ios::binary);
 const auto response = nhttp::request_stream("GET", "https://example.com/data.zip", "", [&](std::string_view bytes) {
-    return static_cast<bool>(file << bytes);    // stops receiving when writing fails
+  return static_cast<bool>(file << bytes);  // stops receiving when writing fails
 });
 if (!response || response->status != 200 || !file.flush()) std::println("download failed");
 ```
@@ -165,8 +168,8 @@ This saves connecting again, which takes most of the time of a short HTTPS reque
 
 ```cpp
 nhttp::Client client;
-const auto first = client.post_json(url, body);     // connects
-const auto second = client.post_json(url, body);    // uses the same connection
+const auto first = client.post_json(url, body);   // connects
+const auto second = client.post_json(url, body);  // uses the same connection
 ```
 
 - Only the connection is kept. Options and headers are given to each request.
@@ -182,10 +185,10 @@ The callbacks only run when something arrives. To interrupt a request while the 
 ```cpp
 std::stop_source source;
 std::jthread worker([&] {
-    const auto response = nhttp::post_json(url, body, {.stop = source.get_token()});
-    if (!response) std::println("{}", response.error().message);    // stopped
+  const auto response = nhttp::post_json(url, body, {.stop = source.get_token()});
+  if (!response) std::println("{}", response.error().message);  // stopped
 });
-source.request_stop();    // the request ends within about a second
+source.request_stop();  // the request ends within about a second
 ```
 
 ### Options
