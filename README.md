@@ -4,8 +4,9 @@ English | [日本語](README.ja.md)
 
 A nano-sized HTTP and Server-Sent Events client for modern C++, in a single header on top of libcurl.
 
-Send a request with any method, and read the response at once. Or stream it as Server-Sent Events, which is how LLM APIs
-send their answers. Everything else is kept to a minimum, so that the header can be read from top to bottom.
+Send a request with any method, and read the response at once or while it arrives. That includes Server-Sent Events, which
+is how LLM APIs stream their answers. Everything else is kept to a minimum, so that the header can be read from top to
+bottom.
 
 > **Requires C++23, GCC 13 or later, and libcurl 7.85 or later.** Compile with `-std=c++23` or later and link with
 > `-lcurl`.
@@ -76,7 +77,8 @@ const auto page = nhttp::get(url, {.max_redirects = 5});
 
 Encode each value on its own, not the whole URL, because `url_encode` also encodes characters such as `/` and `&`.
 
-Redirects are only followed for `GET` and `HEAD`, and only if `max_redirects` is set. Otherwise the 3xx response is returned.
+Redirects are only followed if `max_redirects` is set, and only for `GET` and `HEAD` without a body. Otherwise the 3xx
+response is returned.
 When a redirect leads to another scheme, host or port, only `Accept`, `Accept-Language` and `User-Agent` are sent on, so that
 API keys stay with the server they are meant for. More redirects than `max_redirects` are an error.
 
@@ -104,7 +106,7 @@ const auto response = nhttp::post_sse_stream("https://api.example.com/v1/chat", 
 
 - `on_data` gets the text after `data:`, once per event. If an event has several `data:` lines, they are joined with line
   breaks. The other fields (`event`, `id`, `retry`) and comments are skipped.
-- Returning `false` closes the connection at once. The result is still a response, not an error.
+- Returning `false` ends the transfer at once. The result is still a response, not an error.
 - If the response is not an event stream, as with an HTTP error, `on_data` is not called and the text is in `body`. An
   event stream has a 2xx status and the type `text/event-stream`.
 - `on_data` must not throw. An exception ends the program.
@@ -128,8 +130,8 @@ an error is in `body`.
 
 ### Several requests to the same server
 
-A `Client` has the same functions, and keeps the connection open for the next request. This saves connecting again, which
-takes most of the time of a short HTTPS request.
+A `Client` has the six functions of the table above that send a request, and keeps the connection open for the next request.
+This saves connecting again, which takes most of the time of a short HTTPS request.
 
 ```cpp
 nhttp::Client client;
@@ -140,7 +142,8 @@ const auto second = client.post_json(url, body);    // uses the same connection
 - Only the connection is kept. Options and headers are given to each request.
 - Use a client from one thread at a time, and not inside its own `on_data`. It can be moved, but not copied.
 - After a request that was stopped or failed, the next one connects again if it has to.
-- If the server closes a kept connection just as a request is sent, libcurl sends the request again on a new connection.
+- If the server closes a kept connection just as a request is sent, libcurl sends the request again on a new connection. In
+  rare cases, the server handles a `POST` twice.
 
 ### Stop from another thread
 
@@ -160,18 +163,19 @@ source.request_stop();    // the request ends within about a second
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `headers` | none | Sent with the request, as pairs of a name and a value |
-| `connect_timeout` | 30 seconds | Longest time to connect |
-| `idle_timeout` | 300 seconds | Longest time without receiving anything, `0s` for no limit |
-| `total_timeout` | none | Longest time for the whole request, with its redirects |
-| `max_redirects` | 0 | Most redirects to follow, for `GET` and `HEAD` |
+| `connect_timeout` | 30 seconds | Longest time to connect. `0s` means the default of libcurl, which is 300 seconds |
+| `idle_timeout` | 300 seconds | Longest time without sending or receiving anything, `0s` for no limit |
+| `total_timeout` | `0s` | Longest time for the whole request, with its redirects, `0s` for no limit |
+| `max_redirects` | 0 | Most redirects to follow, for `GET` and `HEAD` without a body |
 | `max_size` | 64 MiB | Most bytes in a body, or in one event of a stream, `0` for no limit |
 | `stop` | none | Ends the request from another thread |
 
 In `{.max_size = ..., .stop = ...}`, C++ requires the options in this order.
 
 There is no limit on the total time by default, because a streamed answer can take long. For the same reason, `max_size`
-does not limit a stream as a whole. A response that is too large is an error. Compressed responses
-are decompressed, and the limit counts the decompressed bytes.
+does not limit a stream of events as a whole. It does not limit what `request_stream` passes on either.
+
+A response that is too large is an error. Compressed responses are decompressed, and the limit counts the decompressed bytes.
 
 ### Limitations
 
