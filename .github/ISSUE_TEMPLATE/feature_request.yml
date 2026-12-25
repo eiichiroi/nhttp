@@ -5,8 +5,8 @@ body:
   - type: markdown
     attributes:
       value: >
-        nhttp stays small on purpose. It sends JSON with POST and reads plain or streamed responses. Other methods,
-        cookies, uploads, WebSocket and parsing JSON are out of scope.
+        nhttp stays small on purpose. It sends requests and reads plain or streamed responses. Cookies, multipart
+        uploads, WebSocket and parsing JSON are out of scope.
   - type: textarea
     id: problem
     attributes:

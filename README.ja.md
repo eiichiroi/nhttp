@@ -4,7 +4,7 @@
 
 次の C++ のための、ごく小さな(nano)HTTP / Server-Sent Events クライアントです。libcurl を土台に、ヘッダ 1 つで動きます。
 
-LLM の API に必要な 2 つのこと、つまり JSON を送り、応答をまとめて、またはストリームで受け取ることだけを行います。それ以外は省き、ヘッダを上から下まで読めるようにしています。
+LLM の API とその周りのツールに必要なこと、つまりリクエストを送り、応答をまとめて、またはストリームで受け取ることだけを行います。それ以外は省き、ヘッダを上から下まで読めるようにしています。
 
 > **C++26、GCC 16 以降、libcurl 7.85 以降が前提です。** `-std=c++26` を付けてコンパイルし、`-lcurl` でリンクします。
 
@@ -13,21 +13,23 @@ LLM の API に必要な 2 つのこと、つまり JSON を送り、応答を�
 | 領域 | 方針 |
 | --- | --- |
 | 通信 | TLS、証明書、HTTP/2、プロキシを含めて libcurl 任せ |
-| 機能 | JSON 文字列の POST と、通常の応答またはストリーム(SSE)の応答の受信 |
+| 機能 | 任意のメソッドと通常の応答、JSON 文字列の POST とストリーム(SSE)の応答 |
 | JSON | 入力も出力も文字列。[njson](https://github.com/eiichiroi/njson) など、好きな JSON ライブラリと組み合わせられます |
 | エラー処理 | `std::expected` のみ。例外なし |
 | スレッド | リクエストは完了まで戻りません。ワーカースレッドで実行し、別のスレッドから中断します |
 
-ほかのメソッド、Cookie、アップロード、WebSocket、再試行、接続の再利用には、あえて対応していません。
+Cookie、multipart のアップロード、WebSocket、再試行、接続の再利用には、あえて対応していません。
 
 ## 使い方
 
 | 関数 | 応答 |
 | --- | --- |
+| `nhttp::get(url, options)` | 全体が届くまで待つ |
+| `nhttp::request(method, url, body, options)` | 全体が届くまで待つ |
 | `nhttp::post_json(url, body, options)` | 全体が届くまで待つ |
 | `nhttp::post_sse_stream(url, body, on_data, options)` | イベントが届くたびに `on_data` を呼ぶ |
 
-どちらも `std::expected<nhttp::HttpResponse, std::string>` を返します。
+いずれも `std::expected<nhttp::HttpResponse, std::string>` を返します。
 
 ### 通常の応答
 
@@ -46,6 +48,27 @@ if (!response) {
 ```
 
 429 などの HTTP エラーは `std::unexpected` ではなく、応答として返します。たいてい本文に原因が書かれているためです。
+
+### ほかのメソッド
+
+```cpp
+const auto page = nhttp::get("https://example.com/", {.max_size = 1'000'000});
+const auto deleted = nhttp::request("DELETE", "https://api.example.com/v1/files/7");
+const auto saved = nhttp::request("PUT", "https://api.example.com/v1/notes/7", "Hello",
+                                  {.headers = {{"Content-Type", "text/plain"}}});
+```
+
+本文は `application/json` として送ります。変えるには、`headers` で `Content-Type` を指定します。メソッドは大文字で書いてください。
+
+### 応答ヘッダ
+
+```cpp
+if (response && response->status == 429) {
+    std::println("retry after {} seconds", response->header("retry-after").value_or("?"));
+}
+```
+
+`header` は大文字と小文字を区別せず、ヘッダがなければ `std::nullopt` を返します。同じヘッダが複数あれば最初のものを返し、すべてのヘッダは `response->headers` に入っています。返される `std::string_view` は、応答の中を指しています。
 
 ### ストリームの応答
 
@@ -80,18 +103,18 @@ source.request_stop();    // the request ends within about a second
 
 | オプション | 既定値 | 意味 |
 | --- | --- | --- |
-| `headers` | なし | `Content-Type: application/json` に加えて送るヘッダ |
+| `headers` | なし | リクエストと一緒に送るヘッダ |
 | `connect_timeout` | 30 秒 | 接続にかけられる最長時間 |
 | `idle_timeout` | 300 秒 | 何も届かない状態の最長時間。`0s` で無制限 |
+| `max_size` | 64 MiB | 本文、またはストリームの 1 イベントの最大バイト数。`0` で無制限 |
 | `stop` | なし | 別のスレッドからリクエストを中断する |
 
-ストリームの応答は長くかかることがあるため、全体の時間には制限がありません。
+ストリームの応答は長くかかることがあるため、全体の時間には制限がありません。同じ理由で、`max_size` もストリーム全体の大きさは制限しません。大きすぎる応答はエラーになります。
 
 ### 制限
 
 - リクエストごとに新しく接続します。
 - リダイレクトには従いません。ヘッダに入れた API キーが、別のホストに送られるのを防ぐためです。
-- 応答の大きさに上限はありません。
 - サーバーが途中で接続を閉じてストリームが終わった場合、正常な終了と区別できないことがあります。`[DONE]` など、使う API の最後のイベントが届いたかを確認してください。
 
 ## ビルドとテスト
