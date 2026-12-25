@@ -30,7 +30,7 @@ Cookies, multipart uploads, WebSocket, retries and connection reuse are left out
 | `nhttp::post_json(url, body, options)` | Waits for all of it |
 | `nhttp::post_sse_stream(url, body, on_data, options)` | Calls `on_data` for each event as it arrives |
 
-All of them return a `std::expected<nhttp::HttpResponse, std::string>`.
+`nhttp::url_encode(text)` prepares text for a URL. All the others return a `std::expected<nhttp::HttpResponse, std::string>`.
 
 ### Plain response
 
@@ -61,6 +61,19 @@ const auto saved = nhttp::request("PUT", "https://api.example.com/v1/notes/7", "
 
 `request` does not assume a format, so set the `Content-Type` of a body in `headers`. `post_json` and `post_sse_stream` send
 `application/json`, which `headers` can replace. Methods are written in upper case.
+
+### URLs and redirects
+
+```cpp
+const std::string url = "https://example.com/search?q=" + nhttp::url_encode("C++ & SSE");    // q=C%2B%2B%20%26%20SSE
+const auto page = nhttp::get(url, {.max_redirects = 5});
+```
+
+Encode each value on its own, not the whole URL, because `url_encode` also encodes characters such as `/` and `&`.
+
+Redirects are only followed for `GET` and `HEAD`, and only if `max_redirects` is set. Otherwise the 3xx response is returned.
+When a redirect leads to another scheme, host or port, only `Accept`, `Accept-Language` and `User-Agent` are sent on, so that
+API keys stay with the server they are meant for. More redirects than `max_redirects` are an error.
 
 ### Response headers
 
@@ -111,18 +124,20 @@ source.request_stop();    // the request ends within about a second
 | `headers` | none | Sent with the request, as pairs of a name and a value |
 | `connect_timeout` | 30 seconds | Longest time to connect |
 | `idle_timeout` | 300 seconds | Longest time without receiving anything, `0s` for no limit |
+| `max_redirects` | 0 | Most redirects to follow, for `GET` and `HEAD` |
 | `max_size` | 64 MiB | Most bytes in a body, or in one event of a stream, `0` for no limit |
 | `stop` | none | Ends the request from another thread |
 
 In `{.max_size = ..., .stop = ...}`, C++ requires the options in this order.
 
 There is no limit on the total time, because a streamed answer can take long. For the same reason, `max_size`
-does not limit a stream as a whole. A response that is too large is an error.
+does not limit a stream as a whole. A response that is too large is an error. Compressed responses
+are decompressed, and the limit counts the decompressed bytes.
 
 ### Limitations
 
 - Each request opens a new connection.
-- Redirects are not followed, so that API keys in the headers never go to another host.
+- Streams are not compressed.
 - A server that ends a stream early by closing the connection cannot always be told from a normal end. Check for the last
   event of your API, such as `[DONE]`.
 

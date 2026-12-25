@@ -7,8 +7,9 @@
 //   nhttp::post_json(url, body, options)                 sends JSON text
 //   nhttp::post_sse_stream(url, body, on_data, options)  sends JSON text and streams the events of the response
 //   nhttp::request(method, url, body, options)           any other method
+//   nhttp::url_encode(text)                              encodes text for a part of a URL
 //
-// They all return std::expected<HttpResponse, std::string>.
+// The first four return std::expected<HttpResponse, std::string>.
 //
 // Requires libcurl 7.85 or later. Compile with -std=c++26 and link with -lcurl
 //
@@ -16,7 +17,7 @@
 //   - The error string is for failures without a complete response, such as a refused connection.
 //     An HTTP error such as 404 is a response, so check status.
 //   - The functions block, and can be called from several threads at once.
-//   - Redirects are not followed, so that API keys in the headers never go to another host.
+//   - Redirects are only followed if max_redirects is set. API keys in the headers never go to another host.
 #pragma once
 
 #include <curl/curl.h>
@@ -25,6 +26,7 @@
 #include <chrono>
 #include <cstddef>
 #include <expected>
+#include <format>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -55,6 +57,7 @@ struct Options {
     Headers headers = {};
     std::chrono::seconds connect_timeout{30};
     std::chrono::seconds idle_timeout{300};   // longest time without receiving anything, 0 for no limit
+    int max_redirects = 0;                    // most redirects to follow, only for GET and HEAD
     std::size_t max_size = 64 * 1024 * 1024;  // most bytes in a body, or in one event of a stream, 0 for no limit
     std::stop_token stop = {};                // ends the request with an error, within about a second
 };
@@ -176,6 +179,8 @@ inline std::expected<HttpResponse, std::string> send(const std::string& method, 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
+    // "" accepts all compressions that libcurl can undo. Streams stay plain, so that events are not held back.
+    if (!events) curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     if (method == "HEAD") {
         curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);  // the response has no body to wait for
     } else if (method != "GET" || !body.empty()) {
@@ -206,16 +211,74 @@ inline std::expected<HttpResponse, std::string> send(const std::string& method, 
     return std::move(transfer.response);
 }
 
+struct Url {
+    std::string text;
+    std::string origin;  // scheme, host and port
+};
+
+// Resolves a Location header, which can be relative to the URL of the request. An empty one gives the URL itself.
+inline std::optional<Url> resolve(const std::string& base, const std::string& location) {
+    const std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> url(curl_url(), curl_url_cleanup);
+    constexpr unsigned flags = CURLU_GUESS_SCHEME | CURLU_URLENCODE | CURLU_ALLOW_SPACE;
+    if (!url || curl_url_set(url.get(), CURLUPART_URL, base.c_str(), flags) != CURLUE_OK) return std::nullopt;
+    if (!location.empty() && curl_url_set(url.get(), CURLUPART_URL, location.c_str(), flags) != CURLUE_OK)
+        return std::nullopt;
+    const auto part = [&](CURLUPart which) {
+        char* text = nullptr;
+        curl_url_get(url.get(), which, &text, which == CURLUPART_PORT ? CURLU_DEFAULT_PORT : 0);
+        const std::unique_ptr<char, decltype(&curl_free)> owner(text, curl_free);
+        return std::string(text ? text : "");
+    };
+    return Url{part(CURLUPART_URL), part(CURLUPART_SCHEME) + "://" + part(CURLUPART_HOST) + ":" + part(CURLUPART_PORT)};
+}
+
+// Follows redirects here and not in libcurl, which would send headers such as x-api-key to another host.
+inline std::expected<HttpResponse, std::string> send_and_follow(const std::string& method, std::string url,
+                                                                const std::string& body, Options options) {
+    for (int followed = 0;; ++followed) {
+        auto response = send(method, url, body, "", options);
+        if (!response || options.max_redirects <= 0 || (method != "GET" && method != "HEAD")) return response;
+        const long status = response->status;
+        const auto location = response->header("Location");
+        const bool redirect = status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+        if (!redirect || !location) return response;
+        if (followed == options.max_redirects) return std::unexpected("too many redirects");
+
+        const auto from = resolve(url, "");
+        const auto to = resolve(url, std::string(*location));
+        if (!from || !to) return std::unexpected("invalid redirect");
+        if (from->origin != to->origin) {
+            std::erase_if(options.headers, [](const auto& header) {
+                const char* name = header.first.c_str();
+                return !curl_strequal(name, "Accept") && !curl_strequal(name, "Accept-Language") &&
+                       !curl_strequal(name, "User-Agent");
+            });
+        }
+        url = to->text;
+    }
+}
+
 }  // namespace detail
+
+// Encodes text for a part of a URL, such as a value in the query: "a b&c" becomes "a%20b%26c"
+inline std::string url_encode(std::string_view text) {
+    constexpr std::string_view plain = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
+    std::string out;
+    for (char c : text) {
+        if (plain.contains(c)) out += c;
+        else out += std::format("%{:02X}", static_cast<unsigned char>(c));
+    }
+    return out;
+}
 
 // Sends a request with any method and waits for the whole response. Set the Content-Type of a body in the options.
 inline std::expected<HttpResponse, std::string> request(const std::string& method, const std::string& url,
                                                         const std::string& body = "", const Options& options = {}) {
-    return detail::send(method, url, body, "", options);
+    return detail::send_and_follow(method, url, body, options);
 }
 
 inline std::expected<HttpResponse, std::string> get(const std::string& url, const Options& options = {}) {
-    return detail::send("GET", url, "", "", options);
+    return detail::send_and_follow("GET", url, "", options);
 }
 
 // Sends JSON text and waits for the whole response

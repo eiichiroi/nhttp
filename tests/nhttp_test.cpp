@@ -56,7 +56,7 @@ private:
     int fd_;
 };
 
-// Accepts one connection on a free local port and passes it to the handler, on another thread
+// Accepts connections on a free local port and passes them to the handler one by one, on another thread
 class Server {
 public:
     explicit Server(std::function<void(Connection&)> handler) : fd_(socket(AF_INET, SOCK_STREAM, 0)) {
@@ -69,16 +69,16 @@ public:
         getsockname(fd_, reinterpret_cast<sockaddr*>(&address), &size);
         url = std::format("http://127.0.0.1:{}/v1", ntohs(address.sin_port));
         thread_ = std::thread([this, handler = std::move(handler)] {
-            const int client = accept(fd_, nullptr, nullptr);
-            if (client < 0) return;
-            Connection connection(client);
-            handler(connection);
+            for (int client; (client = accept(fd_, nullptr, nullptr)) >= 0;) {
+                Connection connection(client);
+                handler(connection);
+            }
         });
     }
     ~Server() { join(); }
     void join() {
         if (!thread_.joinable()) return;
-        shutdown(fd_, SHUT_RDWR);  // wakes accept() if nothing connected
+        shutdown(fd_, SHUT_RDWR);  // ends accept()
         thread_.join();
         close(fd_);
     }
@@ -297,6 +297,88 @@ TEST(Request, RejectsInvalidMethods) {
     }
 }
 
+TEST(Redirect, OnlyFollowedForGetAndHeadWhenAsked) {
+    Server server(reply("HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n"));
+    EXPECT_EQ(nhttp::get(server.url).value_or({}).status, 302);
+    for (const std::string method : {"POST", "PUT", "DELETE"})
+        EXPECT_EQ(nhttp::request(method, server.url, "", {.max_redirects = 5}).value_or({}).status, 302);
+    for (const std::string method : {"GET", "HEAD"}) {
+        const auto response = nhttp::request(method, server.url, "", {.max_redirects = 5});
+        ASSERT_FALSE(response);
+        EXPECT_EQ(response.error(), "too many redirects");
+    }
+}
+
+TEST(Redirect, KeepsHeadersOnTheSameHost) {
+    for (const int status : {301, 302, 303, 307, 308}) {
+        std::vector<std::string> requests;
+        Server server([&](Connection& c) {
+            requests.push_back(c.read_request());
+            if (requests.size() == 1) c.send(std::format("HTTP/1.1 {} X\r\nLocation: ../b c?q=1#top\r\n\r\n", status));
+            else c.send("HTTP/1.1 200 OK\r\n\r\nend");
+        });
+        const auto response =
+            nhttp::get(server.url + "/dir/a", {.headers = {{"x-api-key", "secret"}}, .max_redirects = 1});
+        server.join();
+        ASSERT_TRUE(response) << response.error();
+        EXPECT_EQ(response->body, "end");
+        ASSERT_EQ(requests.size(), 2);
+        EXPECT_TRUE(requests[1].starts_with("GET /v1/b%20c?q=1 HTTP/1.1\r\n")) << requests[1];
+        EXPECT_TRUE(requests[1].contains("\r\nx-api-key: secret\r\n")) << requests[1];
+    }
+}
+
+TEST(Redirect, DropsSecretsForAnotherHost) {
+    std::string request;
+    Server other([&](Connection& c) {
+        request = c.read_request();
+        c.send("HTTP/1.1 200 OK\r\n\r\nother");
+    });
+    Server server(reply("HTTP/1.1 302 Found\r\nLocation: " + other.url + "\r\n\r\n"));
+    const auto response = nhttp::get(server.url, {.headers = {{"Authorization", "Bearer secret"},
+                                                              {"x-api-key", "secret"},
+                                                              {"Cookie", "secret"},
+                                                              {"user-agent", "me"}},
+                                                  .max_redirects = 1});
+    other.join();
+    ASSERT_TRUE(response) << response.error();
+    EXPECT_EQ(response->body, "other");
+    EXPECT_FALSE(request.contains("secret")) << request;
+    EXPECT_TRUE(request.contains("\r\nuser-agent: me\r\n")) << request;
+}
+
+TEST(Redirect, RejectsOtherProtocols) {
+    Server server(reply("HTTP/1.1 302 Found\r\nLocation: file:///etc/hostname\r\n\r\n"));
+    EXPECT_FALSE(nhttp::get(server.url, {.max_redirects = 1}));
+}
+
+TEST(Compression, IsUndone) {
+    const char gzip[] =  // 1000 times "x"
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xab\xa8\x18\x05\xa3\x60\x14\x0c\x77\x00\x00\xe6\xc9\x41\x3b\xe8\x03"
+        "\x00\x00";
+    std::string request;
+    Server server([&](Connection& c) {
+        request = c.read_request();
+        c.send("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n" + std::string(gzip, sizeof gzip - 1));
+    });
+    const auto response = nhttp::get(server.url);
+    const auto too_large = nhttp::get(server.url, {.max_size = 999});  // counts the bytes after decompression
+    server.join();
+    ASSERT_TRUE(response) << response.error();
+    EXPECT_EQ(response->body, std::string(1000, 'x'));
+    EXPECT_TRUE(request.contains("\r\nAccept-Encoding: ")) << request;
+    ASSERT_FALSE(too_large);
+    EXPECT_EQ(too_large.error(), "response is larger than max_size");
+}
+
+TEST(UrlEncode, EncodesEverythingButUnreservedCharacters) {
+    EXPECT_EQ(nhttp::url_encode(""), "");
+    EXPECT_EQ(nhttp::url_encode("AZaz09-._~"), "AZaz09-._~");
+    EXPECT_EQ(nhttp::url_encode("a b&c=d/e?f+g%"), "a%20b%26c%3Dd%2Fe%3Ff%2Bg%25");
+    EXPECT_EQ(nhttp::url_encode("é€"), "%C3%A9%E2%82%AC");
+    EXPECT_EQ(nhttp::url_encode(std::string_view("\0\n", 2)), "%00%0A");
+}
+
 TEST(Response, Headers) {
     // The headers of the interim 103 response are not part of the result
     Server server(
@@ -338,6 +420,7 @@ TEST(PostSseStream, DeliversEventsAsTheyArrive) {
     EXPECT_EQ(response->body, "");
     EXPECT_EQ(events, (Events{R"({"a":1})", "[DONE]"}));
     EXPECT_TRUE(request.contains("\r\nAccept: text/event-stream\r\n")) << request;
+    EXPECT_FALSE(request.contains("Accept-Encoding")) << request;
 }
 
 TEST(PostSseStream, CallbackStopsTheTransfer) {
