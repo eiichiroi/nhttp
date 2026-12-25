@@ -6,7 +6,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
+#include <concepts>
 #include <cstdlib>
 #include <format>
 #include <thread>
@@ -101,9 +103,11 @@ std::function<void(Connection&)> reply(std::string text) {
 const std::string sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n";
 
 using Events = std::vector<std::string>;
-nhttp::OnData append_to(Events& events) {
-    return [&events](std::string_view data) {
-        events.emplace_back(data);
+// Adds the data of each event, or each piece of a body
+auto append_to(Events& events) {
+    return [&events](const auto& received) {
+        if constexpr (std::same_as<decltype(received), const nhttp::Event&>) events.push_back(received.data);
+        else events.emplace_back(received);
         return true;
     };
 }
@@ -117,7 +121,7 @@ TEST(PostJson, SendsRequestAndReturnsResponse) {
     });
     const auto response = nhttp::post_json(server.url, R"({"q":"é"})", {.headers = {{"Authorization", "Bearer k"}}});
     server.join();
-    ASSERT_TRUE(response) << response.error();
+    ASSERT_TRUE(response) << response.error().message;
     EXPECT_EQ(response->status, 200);
     EXPECT_EQ(response->body, R"({"ok":true})");
     EXPECT_TRUE(request.starts_with("POST /v1 HTTP/1.1\r\n")) << request;
@@ -136,7 +140,7 @@ TEST(PostJson, SendsEmptyAndLargeBodies) {
         const std::string body(size, 'x');
         const auto response = nhttp::post_json(server.url, body);
         server.join();
-        ASSERT_TRUE(response) << response.error();
+        ASSERT_TRUE(response) << response.error().message;
         EXPECT_TRUE(request.substr(request.find("\r\n\r\n") + 4) == body);
         EXPECT_FALSE(request.contains("100-continue"));
     }
@@ -145,7 +149,7 @@ TEST(PostJson, SendsEmptyAndLargeBodies) {
 TEST(PostJson, HttpErrorIsAResponse) {
     Server server(reply("HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\n\r\nslow"));
     const auto response = nhttp::post_json(server.url, "{}");
-    ASSERT_TRUE(response) << response.error();
+    ASSERT_TRUE(response) << response.error().message;
     EXPECT_EQ(response->status, 429);
     EXPECT_EQ(response->body, "slow");
 }
@@ -153,7 +157,7 @@ TEST(PostJson, HttpErrorIsAResponse) {
 TEST(PostJson, DoesNotFollowRedirects) {
     Server server(reply("HTTP/1.1 307 Moved\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n"));
     const auto response = nhttp::post_json(server.url, "{}");
-    ASSERT_TRUE(response) << response.error();
+    ASSERT_TRUE(response) << response.error().message;
     EXPECT_EQ(response->status, 307);
 }
 
@@ -165,7 +169,7 @@ TEST(PostJson, ReportsFailures) {
     }
     const auto refused = nhttp::post_json(url, "{}");  // nothing listens there any more
     ASSERT_FALSE(refused);
-    EXPECT_FALSE(refused.error().empty());
+    EXPECT_FALSE(refused.error().message.empty());
 
     EXPECT_FALSE(nhttp::post_json("", "{}"));
     EXPECT_FALSE(nhttp::post_json("file:///etc/hostname", "{}"));
@@ -179,7 +183,7 @@ TEST(PostJson, RejectsHeaderInjection) {
     for (const std::string& value : {std::string("a\r\nX-Evil: 1"), std::string("a\nb"), std::string("a\0b", 3)}) {
         const auto response = nhttp::post_json(url, "{}", {.headers = {{"X-Key", value}}});
         ASSERT_FALSE(response);
-        EXPECT_EQ(response.error(), "header contains a line break or a null character");
+        EXPECT_EQ(response.error().message, "header contains a line break or a null character");
     }
 }
 
@@ -196,7 +200,7 @@ TEST(PostJson, StopsWhileWaiting) {
     const auto start = Clock::now();
     const auto response = nhttp::post_json(server.url, "{}", {.stop = source.get_token()});
     ASSERT_FALSE(response);
-    EXPECT_EQ(response.error(), "stopped");
+    EXPECT_EQ(response.error().message, "stopped");
     EXPECT_LT(Clock::now() - start, 3s);
 }
 
@@ -215,13 +219,13 @@ TEST(PostJson, LimitsTheSize) {
     for (const std::size_t limit : {0uz, 100'000uz}) {
         Server server(reply(text));
         const auto response = nhttp::post_json(server.url, "{}", {.max_size = limit});
-        ASSERT_TRUE(response) << response.error();
+        ASSERT_TRUE(response) << response.error().message;
         EXPECT_EQ(response->body.size(), 100'000);
     }
     Server server(reply(text));
     const auto response = nhttp::post_json(server.url, "{}", {.max_size = 99'999});
     ASSERT_FALSE(response);
-    EXPECT_EQ(response.error(), "response is larger than max_size");
+    EXPECT_EQ(response.error().message, "response is larger than max_size");
 }
 
 TEST(PostJson, TimesOutInTotal) {
@@ -252,7 +256,7 @@ std::string sent_by(Send send) {
     });
     const auto response = send(server.url);
     server.join();
-    EXPECT_TRUE(response) << response.error();
+    EXPECT_TRUE(response) << response.error().message;
     return request;
 }
 
@@ -301,7 +305,7 @@ TEST(Request, HeadDoesNotWaitForABody) {
     });
     const auto response = nhttp::request("HEAD", server.url);
     server.join();
-    ASSERT_TRUE(response) << response.error();
+    ASSERT_TRUE(response) << response.error().message;
     EXPECT_TRUE(request.starts_with("HEAD /v1 ")) << request;
     EXPECT_EQ(response->header("content-length"), "5");
     EXPECT_EQ(response->body, "");
@@ -311,7 +315,7 @@ TEST(Request, RejectsInvalidMethods) {
     for (const std::string method : {"", "get", "GET /x HTTP/1.1\r\nX-Evil: 1\r\n"}) {
         const auto response = nhttp::request(method, "http://127.0.0.1:1/");
         ASSERT_FALSE(response);
-        EXPECT_EQ(response.error(), "method must be in upper case, such as GET");
+        EXPECT_EQ(response.error().message, "method must be in upper case, such as GET");
     }
 }
 
@@ -326,7 +330,7 @@ TEST(Redirect, OnlyFollowedForGetAndHeadWhenAsked) {
     for (const std::string method : {"GET", "HEAD"}) {
         const auto response = nhttp::request(method, server.url, "", {.max_redirects = 5});
         ASSERT_FALSE(response);
-        EXPECT_EQ(response.error(), "too many redirects");
+        EXPECT_EQ(response.error().message, "too many redirects");
     }
 }
 
@@ -341,7 +345,7 @@ TEST(Redirect, KeepsHeadersOnTheSameHost) {
         const auto response =
             nhttp::get(server.url + "/dir/a", {.headers = {{"x-api-key", "secret"}}, .max_redirects = 1});
         server.join();
-        ASSERT_TRUE(response) << response.error();
+        ASSERT_TRUE(response) << response.error().message;
         EXPECT_EQ(response->body, "end");
         ASSERT_EQ(requests.size(), 2);
         EXPECT_TRUE(requests[1].starts_with("GET /v1/b%20c?q=1 HTTP/1.1\r\n")) << requests[1];
@@ -362,7 +366,7 @@ TEST(Redirect, DropsSecretsForAnotherHost) {
                                                               {"user-agent", "me"}},
                                                   .max_redirects = 1});
     other.join();
-    ASSERT_TRUE(response) << response.error();
+    ASSERT_TRUE(response) << response.error().message;
     EXPECT_EQ(response->body, "other");
     EXPECT_FALSE(request.contains("secret")) << request;
     EXPECT_TRUE(request.contains("\r\nuser-agent: me\r\n")) << request;
@@ -396,11 +400,11 @@ TEST(Compression, IsUndone) {
     const auto response = nhttp::get(server.url);
     const auto too_large = nhttp::get(server.url, {.max_size = 999});  // counts the bytes after decompression
     server.join();
-    ASSERT_TRUE(response) << response.error();
+    ASSERT_TRUE(response) << response.error().message;
     EXPECT_EQ(response->body, std::string(1000, 'x'));
     EXPECT_TRUE(request.contains("\r\nAccept-Encoding: ")) << request;
     ASSERT_FALSE(too_large);
-    EXPECT_EQ(too_large.error(), "response is larger than max_size");
+    EXPECT_EQ(too_large.error().message, "response is larger than max_size");
 }
 
 TEST(UrlEncode, EncodesEverythingButUnreservedCharacters) {
@@ -418,12 +422,47 @@ TEST(Response, Headers) {
               "HTTP/1.1 429 Too Many Requests\r\nRetry-After:  20 \r\nX-Empty:\r\n"
               "Set-Cookie: a\r\nSet-Cookie: b\r\nContent-Length: 0\r\n\r\n"));
     const auto response = nhttp::get(server.url);
-    ASSERT_TRUE(response) << response.error();
+    ASSERT_TRUE(response) << response.error().message;
     EXPECT_EQ(response->header("retry-after"), "20");
     EXPECT_EQ(response->header("X-Empty"), "");
     EXPECT_EQ(response->header("Set-Cookie"), "a");
     EXPECT_EQ(response->header("X-Early"), std::nullopt);
     EXPECT_EQ(response->headers.size(), 5);
+}
+
+// ── Errors ──
+TEST(Error, Kinds) {
+    using enum nhttp::ErrorKind;
+    const auto kind = [](const nhttp::Result& result) { return result ? other : result.error().kind; };
+    const std::string closed = [] { return Server([](Connection&) {}).url; }();
+
+    EXPECT_EQ(kind(nhttp::request("get", closed)), invalid_request);
+    EXPECT_EQ(kind(nhttp::get(closed, {.headers = {{"X", "\n"}}})), invalid_request);
+    EXPECT_EQ(kind(nhttp::get("")), invalid_request);
+    EXPECT_EQ(kind(nhttp::get("file:///etc/hostname")), invalid_request);
+    EXPECT_EQ(kind(nhttp::get(closed)), connection);
+    EXPECT_EQ(kind(nhttp::get("http://host.invalid./")), connection);
+
+    std::stop_source source;
+    source.request_stop();
+    EXPECT_EQ(kind(nhttp::get(closed, {.stop = source.get_token()})), stopped);
+
+    const auto kind_for = [&](const std::string& answer, const nhttp::Options& options = {}) {
+        Server server(reply(answer));
+        return kind(nhttp::get(server.url, options));
+    };
+    EXPECT_EQ(kind_for(""), transfer);
+    EXPECT_EQ(kind_for("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ncut"), transfer);
+    EXPECT_EQ(kind_for("HTTP/1.1 200 OK\r\n\r\nlong", {.max_size = 3}), too_large);
+    const std::string moved = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: ";
+    EXPECT_EQ(kind_for(moved + "/\r\n\r\n", {.max_redirects = 1}), redirect);
+    EXPECT_EQ(kind_for(moved + "file:///etc/hostname\r\n\r\n", {.max_redirects = 1}), redirect);
+
+    Server silent([](Connection& c) {
+        c.read_request();
+        c.wait_for_close();
+    });
+    EXPECT_EQ(kind(nhttp::get(silent.url, {.total_timeout = 1s})), timeout);
 }
 
 // ── post_sse_stream ──
@@ -441,13 +480,13 @@ TEST(PostSseStream, DeliversEventsAsTheyArrive) {
         c.send("ta: [DONE]\n\n");
     });
     Events events;
-    const auto response = nhttp::post_sse_stream(server.url, "{}", [&](std::string_view data) {
-        events.emplace_back(data);
+    const auto response = nhttp::post_sse_stream(server.url, "{}", [&](const nhttp::Event& event) {
+        events.push_back(event.data);
         ++received;
         return true;
     });
     server.join();
-    ASSERT_TRUE(response) << response.error();
+    ASSERT_TRUE(response) << response.error().message;
     EXPECT_EQ(response->status, 200);
     EXPECT_EQ(response->body, "");
     EXPECT_EQ(events, (Events{R"({"a":1})", "[DONE]"}));
@@ -463,11 +502,11 @@ TEST(PostSseStream, CallbackStopsTheTransfer) {
     });
     Events events;
     const auto start = Clock::now();
-    const auto response = nhttp::post_sse_stream(server.url, "{}", [&](std::string_view data) {
-        events.emplace_back(data);
-        return data != "2";
+    const auto response = nhttp::post_sse_stream(server.url, "{}", [&](const nhttp::Event& event) {
+        events.push_back(event.data);
+        return event.data != "2";
     });
-    ASSERT_TRUE(response) << response.error();
+    ASSERT_TRUE(response) << response.error().message;
     EXPECT_EQ(response->status, 200);
     EXPECT_EQ(response->header("Content-Type"), "text/event-stream; charset=utf-8");
     EXPECT_EQ(events, (Events{"1", "2"}));
@@ -483,13 +522,13 @@ TEST(PostSseStream, StopTokenEndsTheStream) {
     std::stop_source source;
     const auto start = Clock::now();
     const auto response = nhttp::post_sse_stream(server.url, "{}",
-                                                 [&](std::string_view) {
+                                                 [&](const nhttp::Event&) {
                                                      source.request_stop();
                                                      return true;
                                                  },
                                                  {.stop = source.get_token()});
     ASSERT_FALSE(response);
-    EXPECT_EQ(response.error(), "stopped");
+    EXPECT_EQ(response.error().message, "stopped");
     EXPECT_LT(Clock::now() - start, 3s);
 }
 
@@ -499,7 +538,7 @@ TEST(PostSseStream, OtherResponsesGoToTheBody) {
         Server server(reply("HTTP/1.1 " + head + "\r\n\r\ndata: x\n\n"));
         Events events;
         const auto response = nhttp::post_sse_stream(server.url, "{}", append_to(events));
-        ASSERT_TRUE(response) << response.error();
+        ASSERT_TRUE(response) << response.error().message;
         EXPECT_EQ(response->body, "data: x\n\n") << head;
         EXPECT_EQ(events, Events{}) << head;
     }
@@ -519,7 +558,7 @@ TEST(PostSseStream, LimitsTheSizeOfOneEvent) {
         Server large(reply(sse_head + one_event));
         const auto response = nhttp::post_sse_stream(large.url, "{}", append_to(events), {.max_size = 100});
         ASSERT_FALSE(response);
-        EXPECT_EQ(response.error(), "response is larger than max_size");
+        EXPECT_EQ(response.error().message, "response is larger than max_size");
     }
 }
 
@@ -544,7 +583,7 @@ TEST(RequestStream, PassesOnTheBytes) {
         return true;
     };
     const auto response = nhttp::request_stream("GET", server.url, "", append, {.max_size = 10});
-    ASSERT_TRUE(response) << response.error();
+    ASSERT_TRUE(response) << response.error().message;
     EXPECT_EQ(response->status, 200);
     EXPECT_EQ(response->header("content-length"), "1000000");
     EXPECT_EQ(response->body, "");
@@ -559,7 +598,7 @@ TEST(RequestStream, CallbackStopsTheTransfer) {
         EXPECT_TRUE(c.wait_for_close());
     });
     const auto response = nhttp::request_stream("GET", server.url, "", [](std::string_view) { return false; });
-    ASSERT_TRUE(response) << response.error();
+    ASSERT_TRUE(response) << response.error().message;
     EXPECT_EQ(response->status, 200);
 }
 
@@ -572,7 +611,7 @@ TEST(RequestStream, OnlyPassesOnASuccess) {
     });
     Events pieces;
     const auto response = nhttp::request_stream("GET", server.url, "", append_to(pieces), {.max_redirects = 1});
-    ASSERT_TRUE(response) << response.error();
+    ASSERT_TRUE(response) << response.error().message;
     EXPECT_EQ(response->status, 404);
     EXPECT_EQ(response->body, "none");
     EXPECT_EQ(pieces, Events{});
@@ -587,7 +626,7 @@ TEST(RequestSseStream, WorksWithGet) {
     Events events;
     const auto response = nhttp::request_sse_stream("GET", server.url, "", append_to(events));
     server.join();
-    ASSERT_TRUE(response) << response.error();
+    ASSERT_TRUE(response) << response.error().message;
     EXPECT_EQ(events, (Events{"1", "2"}));
     EXPECT_TRUE(request.starts_with("GET /v1 ")) << request;
     EXPECT_TRUE(request.contains("\r\nAccept: text/event-stream\r\n")) << request;
@@ -634,7 +673,7 @@ TEST(Client, ConnectsAgainWhenTheServerHasClosed) {
     nhttp::Client client;
     for (int i = 0; i < 3; ++i) {
         const auto response = client.post_json(server.url, "{}");
-        ASSERT_TRUE(response) << response.error();
+        ASSERT_TRUE(response) << response.error().message;
         EXPECT_EQ(response->body, "ok");
     }
     server.join();
@@ -654,7 +693,7 @@ TEST(Client, WorksAfterFailuresAndStops) {
     });
     nhttp::Client client;
     EXPECT_FALSE(client.get("file:///"));
-    EXPECT_TRUE(client.post_sse_stream(server.url, "{}", [](std::string_view) { return false; }));
+    EXPECT_TRUE(client.post_sse_stream(server.url, "{}", [](const nhttp::Event&) { return false; }));
     std::stop_source source;
     source.request_stop();
     EXPECT_FALSE(client.get("http://127.0.0.1:1/", {.stop = source.get_token()}));
@@ -666,7 +705,7 @@ TEST(Client, IsNotAvailableInsideItsOwnCallbackOrAfterAMove) {
     nhttp::Client client;
     std::string error;
     const auto response = client.request_stream("GET", server.url, "", [&](std::string_view) {
-        error = client.get(server.url).error_or("");
+        error = client.get(server.url).error_or(nhttp::Error{}).message;
         return true;
     });
     EXPECT_TRUE(response);
@@ -703,6 +742,26 @@ TEST(SseFormat, SameResultForAnyChunkSize) {
         "data: incomplete\n";
     const Events expected = {"one", "no space", " two spaces", "first\nsecond\n", "crlf", "cr", "", "€"};
     for (std::size_t size = 1; size <= text.size(); ++size) EXPECT_EQ(parse(text, size), expected) << size;
+}
+
+TEST(SseFormat, NamesAndIds) {
+    std::vector<nhttp::Event> events;
+    nhttp::detail::SseParser parser([&](const nhttp::Event& event) {
+        events.push_back(event);
+        return true;
+    });
+    parser.feed(
+        "data: a\n\n"
+        "event: delta\nid: 1\ndata: b\n\n"
+        "data: c\n\n"               // the name is gone, the id stays
+        "event: lost\nid: 2\n\n"    // no event without data, but the id counts
+        "event\nid:3\ndata: d\n\n"  // an empty name is the default one
+        "id\ndata: e\n\n");
+    const std::vector<std::array<std::string, 3>> expected = {
+        {"message", "", "a"}, {"delta", "1", "b"}, {"message", "1", "c"}, {"message", "3", "d"}, {"message", "", "e"}};
+    ASSERT_EQ(events.size(), expected.size());
+    for (std::size_t i = 0; i < events.size(); ++i)
+        EXPECT_EQ((std::array{events[i].name, events[i].id, events[i].data}), expected[i]) << i;
 }
 
 }  // namespace

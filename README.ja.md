@@ -27,11 +27,11 @@ Cookie、multipart のアップロード、WebSocket、再試行には、あえ�
 | `nhttp::get(url, options)` | 全体が届くまで待つ |
 | `nhttp::request(method, url, body, options)` | 全体が届くまで待つ |
 | `nhttp::post_json(url, body, options)` | 全体が届くまで待つ |
-| `nhttp::post_sse_stream(url, body, on_data, options)` | イベントが届くたびに `on_data` を呼ぶ |
-| `nhttp::request_sse_stream(method, url, body, on_data, options)` | イベントが届くたびに `on_data` を呼ぶ |
-| `nhttp::request_stream(method, url, body, on_data, options)` | 本文の一部が届くたびに `on_data` を呼ぶ |
+| `nhttp::post_sse_stream(url, body, on_event, options)` | イベントが届くたびに `on_event` を呼ぶ |
+| `nhttp::request_sse_stream(method, url, body, on_event, options)` | イベントが届くたびに `on_event` を呼ぶ |
+| `nhttp::request_stream(method, url, body, on_bytes, options)` | 本文の一部が届くたびに `on_bytes` を呼ぶ |
 
-`nhttp::url_encode(text)` は、文字列を URL に入れられる形にします。それ以外の関数は、いずれも `std::expected<nhttp::HttpResponse, std::string>` を返します。
+`nhttp::url_encode(text)` は、文字列を URL に入れられる形にします。それ以外の関数は、いずれも `nhttp::Result` を返します。これは `std::expected<nhttp::HttpResponse, nhttp::Error>` の別名です。
 
 例では、出力に GCC 14 以降の `std::println` を使っています。ライブラリ自体は使っていません。
 
@@ -43,7 +43,7 @@ Cookie、multipart のアップロード、WebSocket、再試行には、あえ�
 const auto response = nhttp::post_json("https://api.example.com/v1/chat", R"({"q": "Hello"})",
                                        {.headers = {{"Authorization", "Bearer " + api_key}}});
 if (!response) {
-    std::println("failed: {}", response.error());    // no complete response, such as a refused connection
+    std::println("failed: {}", response.error().message);    // no complete response, such as a refused connection
 } else if (response->status != 200) {
     std::println("HTTP {}: {}", response->status, response->body);
 } else {
@@ -52,6 +52,32 @@ if (!response) {
 ```
 
 429 などの HTTP エラーは `std::unexpected` ではなく、応答として返します。たいてい本文に原因が書かれているためです。
+
+### エラー
+
+`Error` には、プログラムで判断するための `kind` と、人が読むための `message` があります。
+
+```cpp
+if (!response) {
+    switch (response.error().kind) {
+        case nhttp::ErrorKind::connection: break;    // nothing was sent, so sending it again is safe
+        case nhttp::ErrorKind::stopped: return;      // asked for with a std::stop_token
+        default: std::println("failed: {}", response.error().message);
+    }
+}
+```
+
+| `ErrorKind` | 意味 |
+| --- | --- |
+| `invalid_request` | 何も送っていない。URL、メソッド、ヘッダの誤り、または `Client` が使用中 |
+| `connection` | 何も送っていない。サーバーが見つからない、または接続できない |
+| `certificate` | 何も送っていない。サーバーの証明書を信頼できない |
+| `timeout` | オプションのいずれかの制限時間に達した |
+| `stopped` | `stop` オプションで中断した |
+| `too_large` | 応答が `max_size` より大きい |
+| `redirect` | リダイレクトが `max_redirects` を超えた、または従えない転送先だった |
+| `transfer` | 通信が途中で切れた。サーバーがリクエストを処理した可能性がある |
+| `other` | メモリ不足など、それ以外 |
 
 ### ほかのメソッド
 
@@ -89,17 +115,18 @@ if (response && response->status == 429) {
 
 ```cpp
 const auto response = nhttp::post_sse_stream("https://api.example.com/v1/chat", R"({"stream": true})",
-    [](std::string_view data) {
-        if (data == "[DONE]") return false;    // stop receiving
-        std::println("{}", data);
+    [](const nhttp::Event& event) {
+        if (event.data == "[DONE]") return false;    // stop receiving
+        std::println("{}", event.data);
         return true;
     });
 ```
 
-- `on_data` には、`data:` の後ろの文字列がイベントごとに 1 回渡されます。1 つのイベントに `data:` の行が複数あれば、改行でつなぎます。ほかのフィールド(`event`、`id`、`retry`)とコメントは読み飛ばします。
+- `on_event` は、イベントごとに 1 回呼ばれます。`data` は `data:` の後ろの文字列です。1 つのイベントに `data:` の行が複数あれば、改行でつなぎます。
+- `name` は `event` フィールドの値で、なければ `message` です。`id` は、サーバーが最後に送った `id` です。`retry` フィールド、コメント、データのないイベントは読み飛ばします。
 - `false` を返すと、すぐに受信を打ち切ります。この場合もエラーではなく、応答が返ります。
-- HTTP エラーなど、応答がイベントストリームでない場合は、`on_data` を呼ばず、内容を `body` に入れます。イベントストリームとして扱うのは、ステータスが 2xx で、種類が `text/event-stream` の応答です。
-- `on_data` から例外を投げないでください。投げるとプログラムが終了します。
+- HTTP エラーなど、応答がイベントストリームでない場合は、`on_event` を呼ばず、内容を `body` に入れます。イベントストリームとして扱うのは、ステータスが 2xx で、種類が `text/event-stream` の応答です。
+- `on_event` から例外を投げないでください。投げるとプログラムが終了します。
 
 `post_sse_stream` は JSON 文字列を送ります。`GET` など、それ以外のリクエストには `request_sse_stream` を使ってください。
 
@@ -115,7 +142,7 @@ const auto response = nhttp::request_stream("GET", "https://example.com/data.zip
 if (!response || response->status != 200 || !file.flush()) std::println("download failed");
 ```
 
-区切りの位置は決まっておらず、文字の途中で分かれることもあります。イベントと同じく、渡すのは 2xx の応答だけで、エラーの内容は `body` に入ります。
+区切りの位置は決まっておらず、文字の途中で分かれることもあります。`false` を返すと受信を打ち切り、例外を投げてはいけない点は、`on_event` と同じです。イベントと同じく、渡すのは 2xx の応答だけで、エラーの内容は `body` に入ります。
 
 ### 同じサーバーに何度も送る
 
@@ -128,19 +155,19 @@ const auto second = client.post_json(url, body);    // uses the same connection
 ```
 
 - 引き継ぐのは接続だけです。オプションとヘッダは、リクエストごとに渡します。
-- 1 つの `Client` を同時に使えるのは 1 つのスレッドだけです。自分の `on_data` の中でも使えません。ムーブはできますが、コピーはできません。
+- 1 つの `Client` を同時に使えるのは 1 つのスレッドだけです。自分のコールバックの中でも使えません。ムーブはできますが、コピーはできません。
 - 中断や失敗のあとは、必要なら次のリクエストでつなぎ直します。
 - 開いたままの接続を、送信と同時にサーバーが閉じた場合は、libcurl が新しい接続でリクエストを送り直します。まれに、サーバーが `POST` を 2 回処理することがあります。
 
 ### 別のスレッドから中断する
 
-`on_data` が呼ばれるのは、何かが届いたときだけです。サーバーが黙っている間にも中断できるようにするには、`std::stop_token` を渡します。
+コールバックが呼ばれるのは、何かが届いたときだけです。サーバーが黙っている間にも中断できるようにするには、`std::stop_token` を渡します。
 
 ```cpp
 std::stop_source source;
 std::jthread worker([&] {
     const auto response = nhttp::post_json(url, body, {.stop = source.get_token()});
-    if (!response) std::println("{}", response.error());    // stopped
+    if (!response) std::println("{}", response.error().message);    // stopped
 });
 source.request_stop();    // the request ends within about a second
 ```

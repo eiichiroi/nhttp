@@ -3,22 +3,22 @@
 // Copyright (c) 2026 eiichiroi
 // SPDX-License-Identifier: MIT
 //
-//   nhttp::get(url, options)                                        fetches a URL
-//   nhttp::post_json(url, body, options)                            sends JSON text
-//   nhttp::request(method, url, body, options)                      any other method
-//   nhttp::post_sse_stream(url, body, on_data, options)             sends JSON text and streams the events
-//   nhttp::request_sse_stream(method, url, body, on_data, options)  streams the events, with any method
-//   nhttp::request_stream(method, url, body, on_data, options)      streams the bytes of the body
-//   nhttp::url_encode(text)                                         encodes text for a part of a URL
+//   nhttp::get(url, options)                                         fetches a URL
+//   nhttp::post_json(url, body, options)                             sends JSON text
+//   nhttp::request(method, url, body, options)                       any other method
+//   nhttp::post_sse_stream(url, body, on_event, options)             sends JSON text and streams the events
+//   nhttp::request_sse_stream(method, url, body, on_event, options)  streams the events, with any method
+//   nhttp::request_stream(method, url, body, on_bytes, options)      streams the bytes of the body
+//   nhttp::url_encode(text)                                          encodes text for a part of a URL
 //
-//   nhttp::Client                                                   has the first six, and keeps the connection
+//   nhttp::Client                                                    has the first six, and keeps the connection
 //
-// All but url_encode return std::expected<HttpResponse, std::string>.
+// All but url_encode return Result, which is std::expected<HttpResponse, Error>.
 //
 // Requires libcurl 7.85 or later. Compile with -std=c++23 and link with -lcurl
 //
 // Conventions:
-//   - The error string is for failures without a complete response, such as a refused connection.
+//   - An Error is for failures without a complete response, such as a refused connection.
 //     An HTTP error such as 404 is a response, so check status.
 //   - The functions block, and can be called from several threads at once. A Client is for one thread at a time.
 //   - Redirects are only followed if max_redirects is set. API keys in the headers never go to another host.
@@ -67,17 +67,70 @@ struct Options {
     std::stop_token stop = {};                // ends the request with an error, within about a second
 };
 
-// Receives the data of one event, or a piece of the body. Return false to stop receiving. Must not throw.
-using OnData = std::move_only_function<bool(std::string_view)>;
+enum class ErrorKind {
+    invalid_request,  // nothing was sent: wrong URL, method or header, or the client is in use
+    connection,       // nothing was sent: the server was not found or did not accept the connection
+    certificate,      // nothing was sent: the certificate of the server is not trusted
+    timeout,          // one of the timeouts in Options
+    stopped,          // Options::stop
+    too_large,        // Options::max_size
+    redirect,         // more redirects than Options::max_redirects, or one that cannot be followed
+    transfer,         // the connection broke, so the server may have handled the request
+    other,            // anything else, such as running out of memory
+};
+
+struct Error {
+    ErrorKind kind = ErrorKind::other;
+    std::string message;
+};
+
+using Result = std::expected<HttpResponse, Error>;
+
+// One Server-Sent Event
+struct Event {
+    std::string name = "message";  // the "event" field
+    std::string id;                // stays the same until the server sends another one
+    std::string data;
+};
+
+// Called while the response arrives. Return false to stop receiving. Must not throw.
+using OnEvent = std::move_only_function<bool(const Event&)>;
+using OnBytes = std::move_only_function<bool(std::string_view)>;
 
 namespace detail {
+
+inline std::unexpected<Error> fail(ErrorKind kind, std::string message) {
+    return std::unexpected(Error{kind, std::move(message)});
+}
+
+inline ErrorKind kind_of(CURLcode code) {
+    switch (code) {
+        case CURLE_URL_MALFORMAT:
+        case CURLE_UNSUPPORTED_PROTOCOL: return ErrorKind::invalid_request;
+        case CURLE_COULDNT_RESOLVE_HOST:
+        case CURLE_COULDNT_RESOLVE_PROXY:
+        case CURLE_COULDNT_CONNECT:
+        case CURLE_PROXY:
+        case CURLE_SSL_CONNECT_ERROR: return ErrorKind::connection;
+        case CURLE_PEER_FAILED_VERIFICATION:
+        case CURLE_SSL_CACERT_BADFILE: return ErrorKind::certificate;
+        case CURLE_OPERATION_TIMEDOUT: return ErrorKind::timeout;
+        case CURLE_SEND_ERROR:
+        case CURLE_RECV_ERROR:
+        case CURLE_GOT_NOTHING:
+        case CURLE_PARTIAL_FILE:
+        case CURLE_HTTP2:
+        case CURLE_HTTP2_STREAM: return ErrorKind::transfer;
+        default: return ErrorKind::other;
+    }
+}
 
 // Splits a stream into events. Chunks can end anywhere, even in the middle of a line.
 class SseParser {
 public:
-    explicit SseParser(OnData on_data) : on_data_(std::move(on_data)) {}
+    explicit SseParser(OnEvent on_event) : on_event_(std::move(on_event)) {}
 
-    // Returns false once on_data asks to stop
+    // Returns false once on_event asks to stop
     bool feed(std::string_view chunk) {
         for (char c : chunk) {
             const bool after_cr = std::exchange(after_cr_, c == '\r');
@@ -89,33 +142,45 @@ public:
     }
 
     // Bytes of the event that has not ended yet
-    std::size_t pending() const { return line_.size() + data_.size(); }
+    std::size_t pending() const { return line_.size() + event_.data.size(); }
 
 private:
     bool end_line() {
         const std::string line = std::exchange(line_, {});
-        if (line.empty()) {  // an empty line ends the event
-            if (data_.empty()) return true;
-            data_.pop_back();  // the last line break
-            return on_data_(std::exchange(data_, {}));
-        }
-        // Other fields (event, id, retry) and comments are ignored
-        if (line == "data") data_ += '\n';
-        else if (line.starts_with("data: ")) data_ += line.substr(6) + '\n';
-        else if (line.starts_with("data:")) data_ += line.substr(5) + '\n';
+        if (line.empty()) return end_event();
+        const std::size_t colon = line.find(':');
+        const std::string field = line.substr(0, colon);
+        std::string value = colon == std::string::npos ? "" : line.substr(colon + 1);
+        if (value.starts_with(' ')) value.erase(0, 1);
+
+        // Other fields (retry) and comments, which start with a colon, are ignored
+        if (field == "data") event_.data += value + '\n';
+        else if (field == "event") event_.name = value.empty() ? "message" : value;
+        else if (field == "id" && !value.contains('\0')) event_.id = value;
         return true;
     }
 
-    OnData on_data_;
+    bool end_event() {
+        bool go_on = true;
+        if (!event_.data.empty()) {  // events without data are ignored
+            event_.data.pop_back();  // the last line break
+            go_on = on_event_(event_);
+        }
+        event_.name = "message";
+        event_.data.clear();
+        return go_on;
+    }
+
+    OnEvent on_event_;
     std::string line_;
-    std::string data_;  // each data line followed by a line break
+    Event event_;  // its data has a line break after each line
     bool after_cr_ = false;
 };
 
 // Where the response goes while it arrives. Without either, it is collected in the body.
 struct Receiver {
     SseParser* events = nullptr;
-    OnData* on_bytes = nullptr;
+    OnBytes* on_bytes = nullptr;
 };
 
 struct Transfer {
@@ -163,11 +228,11 @@ inline int on_progress(void* user, curl_off_t, curl_off_t, curl_off_t, curl_off_
 }
 
 // Sends one request, without following redirects
-inline std::expected<HttpResponse, std::string> send_once(CURL* curl, const std::string& method, const std::string& url,
-                                                          const std::string& body, const std::string& content_type,
-                                                          const Options& options, Receiver receiver) {
+inline Result send_once(CURL* curl, const std::string& method, const std::string& url, const std::string& body,
+                        const std::string& content_type, const Options& options, Receiver receiver) {
     if (method.empty() || method.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ-") != std::string::npos)
-        return std::unexpected("method must be in upper case, such as GET");
+        return fail(ErrorKind::invalid_request, "method must be in upper case, such as GET");
+    if (options.stop.stop_requested()) return fail(ErrorKind::stopped, "stopped");  // before sending anything
 
     // A name without a value removes the header that libcurl adds on its own.
     // "Expect:" turns off waiting for "100 Continue" before sending a large body.
@@ -179,12 +244,12 @@ inline std::expected<HttpResponse, std::string> send_once(CURL* curl, const std:
     for (const auto& [name, value] : options.headers) {
         lines.push_back(value.empty() ? name + ";" : name + ": " + value);  // libcurl sends "name;" with an empty value
         if (lines.back().find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos)
-            return std::unexpected("header contains a line break or a null character");
+            return fail(ErrorKind::invalid_request, "header contains a line break or a null character");
     }
     std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(nullptr, curl_slist_free_all);
     for (const std::string& line : lines) {
         curl_slist* head = curl_slist_append(headers.get(), line.c_str());
-        if (!head) return std::unexpected("out of memory");
+        if (!head) return fail(ErrorKind::other, "out of memory");
         headers.release();
         headers.reset(head);
     }
@@ -218,10 +283,10 @@ inline std::expected<HttpResponse, std::string> send_once(CURL* curl, const std:
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);  // signals are not safe with threads
 
     const CURLcode code = curl_easy_perform(curl);
-    if (code == CURLE_ABORTED_BY_CALLBACK) return std::unexpected("stopped");
-    if (transfer.too_large) return std::unexpected("response is larger than max_size");
+    if (code == CURLE_ABORTED_BY_CALLBACK) return fail(ErrorKind::stopped, "stopped");
+    if (transfer.too_large) return fail(ErrorKind::too_large, "response is larger than max_size");
     if (code != CURLE_OK && !transfer.stopped_by_callback)
-        return std::unexpected(error[0] ? error : curl_easy_strerror(code));
+        return fail(kind_of(code), error[0] ? error : curl_easy_strerror(code));
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &transfer.response.status);
     curl_header* header = nullptr;
     while ((header = curl_easy_nextheader(curl, CURLH_HEADER, -1, header))) {
@@ -254,9 +319,8 @@ inline std::optional<Url> resolve(const std::string& base, const std::string& lo
 }
 
 // Follows redirects here and not in libcurl, which would send headers such as x-api-key to another host.
-inline std::expected<HttpResponse, std::string> send(CURL* curl, const std::string& method, std::string url,
-                                                     const std::string& body, const std::string& content_type,
-                                                     Options options, Receiver receiver = {}) {
+inline Result send(CURL* curl, const std::string& method, std::string url, const std::string& body,
+                   const std::string& content_type, Options options, Receiver receiver = {}) {
     const auto start = std::chrono::steady_clock::now();
     const std::chrono::seconds total_timeout = options.total_timeout;
     for (int followed = 0;; ++followed) {
@@ -268,11 +332,12 @@ inline std::expected<HttpResponse, std::string> send(CURL* curl, const std::stri
         const auto location = response->header("Location");
         const bool redirect = status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
         if (!redirect || !location) return response;
-        if (followed == options.max_redirects) return std::unexpected("too many redirects");
+        if (followed == options.max_redirects) return fail(ErrorKind::redirect, "too many redirects");
 
         const auto from = resolve(url, "");
         const auto to = resolve(url, std::string(*location));
-        if (!from || !to) return std::unexpected("invalid redirect");
+        if (!from || !to || !(to->origin.starts_with("http://") || to->origin.starts_with("https://")))
+            return fail(ErrorKind::redirect, "invalid redirect");
         if (from->origin != to->origin) {
             std::erase_if(options.headers, [](const auto& header) {
                 const char* name = header.first.c_str();
@@ -284,7 +349,7 @@ inline std::expected<HttpResponse, std::string> send(CURL* curl, const std::stri
         if (total_timeout.count() > 0) {
             const auto elapsed = std::chrono::steady_clock::now() - start;
             options.total_timeout = std::chrono::ceil<std::chrono::seconds>(total_timeout - elapsed);
-            if (options.total_timeout.count() <= 0) return std::unexpected("timed out");
+            if (options.total_timeout.count() <= 0) return fail(ErrorKind::timeout, "timed out");
         }
     }
 }
@@ -312,52 +377,48 @@ public:
     }
 
     // Sends a request with any method and waits for the whole response. Set the Content-Type of a body in the options.
-    std::expected<HttpResponse, std::string> request(const std::string& method, const std::string& url,
-                                                     const std::string& body = "", const Options& options = {}) {
+    Result request(const std::string& method, const std::string& url, const std::string& body = "",
+                   const Options& options = {}) {
         return send(method, url, body, "", options);
     }
 
-    std::expected<HttpResponse, std::string> get(const std::string& url, const Options& options = {}) {
-        return send("GET", url, "", "", options);
-    }
+    Result get(const std::string& url, const Options& options = {}) { return send("GET", url, "", "", options); }
 
     // Sends JSON text and waits for the whole response
-    std::expected<HttpResponse, std::string> post_json(const std::string& url, const std::string& body,
-                                                       const Options& options = {}) {
+    Result post_json(const std::string& url, const std::string& body, const Options& options = {}) {
         return send("POST", url, body, "application/json", options);
     }
 
-    // The functions below call on_data while the response arrives. Stopping from on_data is not an error.
+    // The functions below call on_event or on_bytes while the response arrives. Stopping from there is not an error.
     // The body stays empty, unless the response is something else than asked for, as with an HTTP error.
 
-    // Calls on_data for each piece of the body, which can end anywhere. The size is not limited.
-    std::expected<HttpResponse, std::string> request_stream(const std::string& method, const std::string& url,
-                                                            const std::string& body, OnData on_data,
-                                                            const Options& options = {}) {
-        return send(method, url, body, "", options, {.on_bytes = &on_data});
+    // Calls on_bytes for each piece of the body, which can end anywhere. The size is not limited.
+    Result request_stream(const std::string& method, const std::string& url, const std::string& body, OnBytes on_bytes,
+                          const Options& options = {}) {
+        return send(method, url, body, "", options, {.on_bytes = &on_bytes});
     }
 
-    // Calls on_data for the data of each Server-Sent Event
-    std::expected<HttpResponse, std::string> request_sse_stream(const std::string& method, const std::string& url,
-                                                                const std::string& body, OnData on_data,
-                                                                const Options& options = {}) {
-        detail::SseParser events(std::move(on_data));
+    // Calls on_event for each Server-Sent Event
+    Result request_sse_stream(const std::string& method, const std::string& url, const std::string& body,
+                              OnEvent on_event, const Options& options = {}) {
+        detail::SseParser events(std::move(on_event));
         return send(method, url, body, "", options, {.events = &events});
     }
 
-    // Sends JSON text and calls on_data for the data of each Server-Sent Event
-    std::expected<HttpResponse, std::string> post_sse_stream(const std::string& url, const std::string& body,
-                                                             OnData on_data, const Options& options = {}) {
-        detail::SseParser events(std::move(on_data));
+    // Sends JSON text and calls on_event for each Server-Sent Event
+    Result post_sse_stream(const std::string& url, const std::string& body, OnEvent on_event,
+                           const Options& options = {}) {
+        detail::SseParser events(std::move(on_event));
         return send("POST", url, body, "application/json", options, {.events = &events});
     }
 
 private:
-    std::expected<HttpResponse, std::string> send(const std::string& method, const std::string& url,
-                                                  const std::string& body, const std::string& content_type,
-                                                  const Options& options, detail::Receiver receiver = {}) {
-        if (!curl_) return std::unexpected("client is in use, was moved from or could not be initialized");
-        auto curl = std::move(curl_);  // so that on_data cannot use this client during the request
+    Result send(const std::string& method, const std::string& url, const std::string& body,
+                const std::string& content_type, const Options& options, detail::Receiver receiver = {}) {
+        if (!curl_)
+            return detail::fail(ErrorKind::invalid_request,
+                                "client is in use, was moved from or could not be initialized");
+        auto curl = std::move(curl_);  // so that the callbacks cannot use this client during the request
         auto response = detail::send(curl.get(), method, url, body, content_type, options, receiver);
         curl_ = std::move(curl);
         return response;
@@ -368,35 +429,30 @@ private:
 
 // The same functions for a single request, each with a connection of its own
 
-inline std::expected<HttpResponse, std::string> request(const std::string& method, const std::string& url,
-                                                        const std::string& body = "", const Options& options = {}) {
+inline Result request(const std::string& method, const std::string& url, const std::string& body = "",
+                      const Options& options = {}) {
     return Client().request(method, url, body, options);
 }
 
-inline std::expected<HttpResponse, std::string> get(const std::string& url, const Options& options = {}) {
-    return Client().get(url, options);
-}
+inline Result get(const std::string& url, const Options& options = {}) { return Client().get(url, options); }
 
-inline std::expected<HttpResponse, std::string> post_json(const std::string& url, const std::string& body,
-                                                          const Options& options = {}) {
+inline Result post_json(const std::string& url, const std::string& body, const Options& options = {}) {
     return Client().post_json(url, body, options);
 }
 
-inline std::expected<HttpResponse, std::string> request_stream(const std::string& method, const std::string& url,
-                                                               const std::string& body, OnData on_data,
-                                                               const Options& options = {}) {
-    return Client().request_stream(method, url, body, std::move(on_data), options);
+inline Result request_stream(const std::string& method, const std::string& url, const std::string& body,
+                             OnBytes on_bytes, const Options& options = {}) {
+    return Client().request_stream(method, url, body, std::move(on_bytes), options);
 }
 
-inline std::expected<HttpResponse, std::string> request_sse_stream(const std::string& method, const std::string& url,
-                                                                   const std::string& body, OnData on_data,
-                                                                   const Options& options = {}) {
-    return Client().request_sse_stream(method, url, body, std::move(on_data), options);
+inline Result request_sse_stream(const std::string& method, const std::string& url, const std::string& body,
+                                 OnEvent on_event, const Options& options = {}) {
+    return Client().request_sse_stream(method, url, body, std::move(on_event), options);
 }
 
-inline std::expected<HttpResponse, std::string> post_sse_stream(const std::string& url, const std::string& body,
-                                                                OnData on_data, const Options& options = {}) {
-    return Client().post_sse_stream(url, body, std::move(on_data), options);
+inline Result post_sse_stream(const std::string& url, const std::string& body, OnEvent on_event,
+                              const Options& options = {}) {
+    return Client().post_sse_stream(url, body, std::move(on_event), options);
 }
 
 }  // namespace nhttp
