@@ -247,7 +247,7 @@ TEST(Request, Get) {
     EXPECT_FALSE(request.contains("Content-")) << request;
 
     Server server(reply("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"));
-    EXPECT_EQ(nhttp::get(server.url).value_or({}).body, "hello");
+    EXPECT_EQ(nhttp::get(server.url).value_or(nhttp::HttpResponse{}).body, "hello");
 }
 
 TEST(Request, OtherMethods) {
@@ -299,9 +299,10 @@ TEST(Request, RejectsInvalidMethods) {
 
 TEST(Redirect, OnlyFollowedForGetAndHeadWhenAsked) {
     Server server(reply("HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n"));
-    EXPECT_EQ(nhttp::get(server.url).value_or({}).status, 302);
+    EXPECT_EQ(nhttp::get(server.url).value_or(nhttp::HttpResponse{}).status, 302);
     for (const std::string method : {"POST", "PUT", "DELETE"})
-        EXPECT_EQ(nhttp::request(method, server.url, "", {.max_redirects = 5}).value_or({}).status, 302);
+        EXPECT_EQ(nhttp::request(method, server.url, "", {.max_redirects = 5}).value_or(nhttp::HttpResponse{}).status,
+                  302);
     for (const std::string method : {"GET", "HEAD"}) {
         const auto response = nhttp::request(method, server.url, "", {.max_redirects = 5});
         ASSERT_FALSE(response);
