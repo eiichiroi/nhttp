@@ -29,7 +29,7 @@ Cookie、multipart のアップロード、WebSocket、再試行、接続の再�
 | `nhttp::post_json(url, body, options)` | 全体が届くまで待つ |
 | `nhttp::post_sse_stream(url, body, on_data, options)` | イベントが届くたびに `on_data` を呼ぶ |
 
-いずれも `std::expected<nhttp::HttpResponse, std::string>` を返します。
+`nhttp::url_encode(text)` は、文字列を URL に入れられる形にします。それ以外の関数は、いずれも `std::expected<nhttp::HttpResponse, std::string>` を返します。
 
 ### 通常の応答
 
@@ -59,6 +59,17 @@ const auto saved = nhttp::request("PUT", "https://api.example.com/v1/notes/7", "
 ```
 
 `request` は本文の形式を仮定しないので、`Content-Type` は `headers` で指定します。`post_json` と `post_sse_stream` は `application/json` として送りますが、`headers` で変えられます。メソッドは大文字で書いてください。
+
+### URL とリダイレクト
+
+```cpp
+const std::string url = "https://example.com/search?q=" + nhttp::url_encode("C++ & SSE");    // q=C%2B%2B%20%26%20SSE
+const auto page = nhttp::get(url, {.max_redirects = 5});
+```
+
+`url_encode` は `/` や `&` も変換するので、URL 全体ではなく、値ごとに使ってください。
+
+リダイレクトに従うのは、`max_redirects` を指定した `GET` と `HEAD` だけです。それ以外では、3xx の応答をそのまま返します。転送先のスキーム、ホスト、ポートのどれかが変わるときは、`Accept`、`Accept-Language`、`User-Agent` だけを送ります。API キーを、本来の相手以外に渡さないためです。`max_redirects` の回数を超えるとエラーになります。
 
 ### 応答ヘッダ
 
@@ -106,17 +117,18 @@ source.request_stop();    // the request ends within about a second
 | `headers` | なし | リクエストと一緒に送るヘッダ(名前と値の組) |
 | `connect_timeout` | 30 秒 | 接続にかけられる最長時間 |
 | `idle_timeout` | 300 秒 | 何も届かない状態の最長時間。`0s` で無制限 |
+| `max_redirects` | 0 | `GET` と `HEAD` でリダイレクトに従う最大回数 |
 | `max_size` | 64 MiB | 本文、またはストリームの 1 イベントの最大バイト数。`0` で無制限 |
 | `stop` | なし | 別のスレッドからリクエストを中断する |
 
 `{.max_size = ..., .stop = ...}` のように書くときは、C++ の規則により、この順番で並べる必要があります。
 
-ストリームの応答は長くかかることがあるため、全体の時間には制限がありません。同じ理由で、`max_size` もストリーム全体の大きさは制限しません。大きすぎる応答はエラーになります。
+ストリームの応答は長くかかることがあるため、全体の時間には制限がありません。同じ理由で、`max_size` もストリーム全体の大きさは制限しません。大きすぎる応答はエラーになります。圧縮された応答は展開し、展開後の大きさで数えます。
 
 ### 制限
 
 - リクエストごとに新しく接続します。
-- リダイレクトには従いません。ヘッダに入れた API キーが、別のホストに送られるのを防ぐためです。
+- ストリームは圧縮なしで受け取ります。
 - サーバーが途中で接続を閉じてストリームが終わった場合、正常な終了と区別できないことがあります。`[DONE]` など、使う API の最後のイベントが届いたかを確認してください。
 
 ## ビルドとテスト
