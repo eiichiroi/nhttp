@@ -59,7 +59,8 @@ const auto saved = nhttp::request("PUT", "https://api.example.com/v1/notes/7", "
                                   {.headers = {{"Content-Type", "text/plain"}}});
 ```
 
-A body is sent as `application/json`, unless `headers` has another `Content-Type`. Methods are written in upper case.
+`request` does not assume a format, so set the `Content-Type` of a body in `headers`. `post_json` and `post_sse_stream` send
+`application/json`, which `headers` can replace. Methods are written in upper case.
 
 ### Response headers
 
@@ -107,11 +108,13 @@ source.request_stop();    // the request ends within about a second
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `headers` | none | Sent with the request |
+| `headers` | none | Sent with the request, as pairs of a name and a value |
 | `connect_timeout` | 30 seconds | Longest time to connect |
 | `idle_timeout` | 300 seconds | Longest time without receiving anything, `0s` for no limit |
 | `max_size` | 64 MiB | Most bytes in a body, or in one event of a stream, `0` for no limit |
 | `stop` | none | Ends the request from another thread |
+
+In `{.max_size = ..., .stop = ...}`, C++ requires the options in this order.
 
 There is no limit on the total time, because a streamed answer can take long. For the same reason, `max_size`
 does not limit a stream as a whole. A response that is too large is an error.

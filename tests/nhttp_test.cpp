@@ -253,7 +253,7 @@ TEST(Request, Get) {
 TEST(Request, OtherMethods) {
     const std::string put = sent_by([](auto& url) { return nhttp::request("PUT", url, "{}"); });
     EXPECT_TRUE(put.starts_with("PUT /v1 ")) << put;
-    EXPECT_TRUE(put.contains("\r\nContent-Type: application/json\r\n")) << put;
+    EXPECT_FALSE(put.contains("Content-Type")) << put;  // only post_json and post_sse_stream assume JSON
     EXPECT_TRUE(put.ends_with("\r\n\r\n{}")) << put;
 
     const std::string del = sent_by([](auto& url) { return nhttp::request("DELETE", url); });
@@ -265,12 +265,13 @@ TEST(Request, OtherMethods) {
     EXPECT_TRUE(get.ends_with("\r\n\r\n{}")) << get;
 }
 
-TEST(Request, ContentTypeCanBeReplaced) {
-    const std::string request = sent_by([](auto& url) {
-        return nhttp::request("POST", url, "a=1", {.headers = {{"content-type", "application/x-www-form-urlencoded"}}});
-    });
-    EXPECT_TRUE(request.contains("\r\ncontent-type: application/x-www-form-urlencoded\r\n")) << request;
-    EXPECT_FALSE(request.contains("application/json")) << request;
+TEST(Request, ContentTypeIsSetInTheHeaders) {
+    const nhttp::Options options{.headers = {{"content-type", "text/plain"}}};
+    for (const std::string& request : {sent_by([&](auto& url) { return nhttp::request("POST", url, "a", options); }),
+                                       sent_by([&](auto& url) { return nhttp::post_json(url, "a", options); })}) {
+        EXPECT_TRUE(request.contains("\r\ncontent-type: text/plain\r\n")) << request;
+        EXPECT_FALSE(request.contains("Content-Type")) << request;
+    }
 }
 
 TEST(Request, HeadDoesNotWaitForABody) {

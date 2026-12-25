@@ -58,7 +58,7 @@ const auto saved = nhttp::request("PUT", "https://api.example.com/v1/notes/7", "
                                   {.headers = {{"Content-Type", "text/plain"}}});
 ```
 
-本文は `application/json` として送ります。変えるには、`headers` で `Content-Type` を指定します。メソッドは大文字で書いてください。
+`request` は本文の形式を仮定しないので、`Content-Type` は `headers` で指定します。`post_json` と `post_sse_stream` は `application/json` として送りますが、`headers` で変えられます。メソッドは大文字で書いてください。
 
 ### 応答ヘッダ
 
@@ -103,11 +103,13 @@ source.request_stop();    // the request ends within about a second
 
 | オプション | 既定値 | 意味 |
 | --- | --- | --- |
-| `headers` | なし | リクエストと一緒に送るヘッダ |
+| `headers` | なし | リクエストと一緒に送るヘッダ(名前と値の組) |
 | `connect_timeout` | 30 秒 | 接続にかけられる最長時間 |
 | `idle_timeout` | 300 秒 | 何も届かない状態の最長時間。`0s` で無制限 |
 | `max_size` | 64 MiB | 本文、またはストリームの 1 イベントの最大バイト数。`0` で無制限 |
 | `stop` | なし | 別のスレッドからリクエストを中断する |
+
+`{.max_size = ..., .stop = ...}` のように書くときは、C++ の規則により、この順番で並べる必要があります。
 
 ストリームの応答は長くかかることがあるため、全体の時間には制限がありません。同じ理由で、`max_size` もストリーム全体の大きさは制限しません。大きすぎる応答はエラーになります。
 
