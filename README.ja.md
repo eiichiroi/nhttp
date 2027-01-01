@@ -172,7 +172,7 @@ std::jthread worker([&] {
   const auto response = nhttp::post_json(url, body, {.stop = source.get_token()});
   if (!response) std::println("{}", response.error().message);  // stopped
 });
-source.request_stop();  // the request ends within about a second
+source.request_stop();  // the request ends at once
 ```
 
 ### オプション
