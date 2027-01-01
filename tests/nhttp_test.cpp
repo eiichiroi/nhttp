@@ -206,7 +206,7 @@ TEST(PostJson, StopsWhileWaiting) {
   const auto response = nhttp::post_json(server.url, "{}", {.stop = source.get_token()});
   ASSERT_FALSE(response);
   EXPECT_EQ(response.error().message, "stopped");
-  EXPECT_LT(Clock::now() - start, 3s);
+  EXPECT_LT(Clock::now() - start, 600ms);
 }
 
 TEST(PostJson, TimesOutWhenIdle) {
@@ -537,7 +537,33 @@ TEST(PostSseStream, StopTokenEndsTheStream) {
                                                {.stop = source.get_token()});
   ASSERT_FALSE(response);
   EXPECT_EQ(response.error().message, "stopped");
-  EXPECT_LT(Clock::now() - start, 3s);
+  EXPECT_LT(Clock::now() - start, 500ms);
+}
+
+// Once before the response, and once after the first event
+TEST(PostSseStream, StopsAtOnceWhileTheServerIsSilent) {
+  for (const std::string& sent : {std::string(), sse_head + "data: 1\n\n"}) {
+    Server server([&](Connection& c) {
+      c.read_request();
+      c.send(sent);
+      c.wait_for_close();
+    });
+    nhttp::Client client;
+    std::stop_source source;
+    Clock::time_point stopped_at;
+    std::jthread stopper([&] {
+      std::this_thread::sleep_for(200ms);
+      stopped_at = Clock::now();
+      source.request_stop();
+    });
+    const auto ignore = [](const nhttp::Event&) { return true; };
+    const auto response = client.post_sse_stream(server.url, "{}", ignore, {.stop = source.get_token()});
+    const auto returned_at = Clock::now();
+    stopper.join();
+    ASSERT_FALSE(response);
+    EXPECT_EQ(response.error().kind, nhttp::ErrorKind::stopped);
+    EXPECT_LT(returned_at - stopped_at, 100ms);
+  }
 }
 
 TEST(PostSseStream, OtherResponsesGoToTheBody) {

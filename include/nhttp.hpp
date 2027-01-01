@@ -65,7 +65,7 @@ struct Options {
   std::chrono::seconds total_timeout{0};    // longest time for all of it, redirects included, 0 for no limit
   int max_redirects = 0;                    // most redirects to follow, only for GET and HEAD without a body
   std::size_t max_size = 64 * 1024 * 1024;  // most bytes in a body, or in one event of a stream, 0 for no limit
-  std::stop_token stop = {};                // ends the request with an error, within about a second
+  std::stop_token stop = {};                // ends the request at once, with an error
 };
 
 enum class ErrorKind {
@@ -197,11 +197,16 @@ struct Receiver {
   OnBytes* on_bytes = nullptr;
 };
 
+// The handles of libcurl for one request at a time
+struct Handles {
+  std::unique_ptr<CURLM, decltype(&curl_multi_cleanup)> multi{nullptr, curl_multi_cleanup};  // keeps the connections
+  std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> easy{nullptr, curl_easy_cleanup};
+};
+
 struct Transfer {
   CURL* curl = nullptr;
   Receiver receiver = {};
   std::size_t max_size = 0;
-  std::stop_token stop = {};
   HttpResponse response = {};
   bool stopped_by_callback = false;
   bool too_large = false;
@@ -236,14 +241,30 @@ inline std::size_t on_write(char* bytes, std::size_t, std::size_t size, void* us
   return transfer.stopped_by_callback || transfer.too_large ? CURL_WRITEFUNC_ERROR : size;
 }
 
-// Called by libcurl about once a second, even when nothing arrives. Returning non-zero ends the transfer.
-inline int on_progress(void* user, curl_off_t, curl_off_t, curl_off_t, curl_off_t) noexcept {
-  return static_cast<Transfer*>(user)->stop.stop_requested();
+// Like curl_easy_perform, which cannot be woken up while it waits for the server. Returns CURLE_ABORTED_BY_CALLBACK
+// when asked to stop.
+inline CURLcode perform(const Handles& handles, const std::stop_token& stop) {
+  CURLM* multi = handles.multi.get();
+  const std::stop_callback wake_up(stop, [multi] { curl_multi_wakeup(multi); });
+  if (curl_multi_add_handle(multi, handles.easy.get()) != CURLM_OK) return CURLE_FAILED_INIT;
+  CURLMcode status = CURLM_OK;
+  int running = 1;
+  while (running && status == CURLM_OK && !stop.stop_requested()) {
+    status = curl_multi_perform(multi, &running);
+    // Waits until something arrives, a timeout is due or wake_up is called
+    if (running && status == CURLM_OK) status = curl_multi_poll(multi, nullptr, 0, 1000, nullptr);
+  }
+  CURLcode result = status == CURLM_OK ? CURLE_ABORTED_BY_CALLBACK : CURLE_FAILED_INIT;
+  int left = 0;
+  if (const CURLMsg* done = curl_multi_info_read(multi, &left)) result = done->data.result;
+  curl_multi_remove_handle(multi, handles.easy.get());  // closes the connection if the transfer has not ended
+  return result;
 }
 
 // Sends one request, without following redirects
-inline Result send_once(CURL* curl, const std::string& method, const std::string& url, const std::string& body,
-                        const std::string& content_type, const Options& options, Receiver receiver) {
+inline Result send_once(const Handles& handles, const std::string& method, const std::string& url,
+                        const std::string& body, const std::string& content_type, const Options& options,
+                        Receiver receiver) {
   if (method.empty() || method.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ-") != std::string::npos) {
     return fail(ErrorKind::invalid_request, "method must be in upper case, such as GET");
   }
@@ -271,7 +292,8 @@ inline Result send_once(CURL* curl, const std::string& method, const std::string
     headers.reset(head);
   }
 
-  Transfer transfer{.curl = curl, .receiver = receiver, .max_size = options.max_size, .stop = options.stop};
+  CURL* curl = handles.easy.get();
+  Transfer transfer{.curl = curl, .receiver = receiver, .max_size = options.max_size};
   char error[CURL_ERROR_SIZE] = "";
   // Clears all options at the end, since they point to variables of this function. The connection stays open.
   const std::unique_ptr<CURL, decltype(&curl_easy_reset)> reset(curl, curl_easy_reset);
@@ -289,17 +311,17 @@ inline Result send_once(CURL* curl, const std::string& method, const std::string
   }
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &on_write);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &transfer);
-  curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, &on_progress);
-  curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &transfer);
-  curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
   curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, static_cast<long>(options.connect_timeout.count()));
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, static_cast<long>(options.total_timeout.count()));
   curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);  // bytes per second
   curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, static_cast<long>(options.idle_timeout.count()));
   curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error);
   curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);  // signals are not safe with threads
+#if CURL_AT_LEAST_VERSION(7, 87, 0)
+  curl_easy_setopt(curl, CURLOPT_QUICK_EXIT, 1L);  // stopping does not wait for a slow name lookup
+#endif
 
-  const CURLcode code = curl_easy_perform(curl);
+  const CURLcode code = perform(handles, options.stop);
   if (code == CURLE_ABORTED_BY_CALLBACK) return fail(ErrorKind::stopped, "stopped");
   if (transfer.too_large) return fail(ErrorKind::too_large, "response is larger than max_size");
   if (code != CURLE_OK && !transfer.stopped_by_callback) {
@@ -338,12 +360,12 @@ inline std::optional<Url> resolve(const std::string& base, const std::string& lo
 }
 
 // Follows redirects here and not in libcurl, which would send headers such as x-api-key to another host.
-inline Result send(CURL* curl, const std::string& method, std::string url, const std::string& body,
+inline Result send(const Handles& handles, const std::string& method, std::string url, const std::string& body,
                    const std::string& content_type, Options options, Receiver receiver = {}) {
   const auto start = std::chrono::steady_clock::now();
   const std::chrono::seconds total_timeout = options.total_timeout;
   for (int followed = 0;; ++followed) {
-    auto response = send_once(curl, method, url, body, content_type, options, receiver);
+    auto response = send_once(handles, method, url, body, content_type, options, receiver);
     // A body is not sent to another place, just like the API keys
     const bool can_follow = (method == "GET" || method == "HEAD") && body.empty();
     if (!response || options.max_redirects <= 0 || !can_follow) return response;
@@ -394,9 +416,15 @@ inline std::string url_encode(std::string_view text) {
 // Use a client from one thread at a time. It can be moved, but not copied.
 class Client {
  public:
-  Client() : curl_(nullptr, curl_easy_cleanup) {
+  Client() {
     static const CURLcode global = curl_global_init(CURL_GLOBAL_DEFAULT);  // once, for the first client
-    if (global == CURLE_OK) curl_.reset(curl_easy_init());
+    if (global != CURLE_OK) return;
+    handles_.multi.reset(curl_multi_init());
+    if (!handles_.multi) return;
+#if CURL_AT_LEAST_VERSION(8, 20, 0)
+    curl_multi_setopt(handles_.multi.get(), CURLMOPT_QUICK_EXIT, 1L);  // ending the client does not wait either
+#endif
+    handles_.easy.reset(curl_easy_init());
   }
 
   // Sends a request with any method and waits for the whole response. Set the Content-Type of a body in the options.
@@ -438,16 +466,16 @@ class Client {
  private:
   Result send(const std::string& method, const std::string& url, const std::string& body,
               const std::string& content_type, const Options& options, detail::Receiver receiver = {}) {
-    if (!curl_) {
+    if (!handles_.easy) {
       return detail::fail(ErrorKind::invalid_request, "client is in use, was moved from or could not be initialized");
     }
-    auto curl = std::move(curl_);  // so that the callbacks cannot use this client during the request
-    auto response = detail::send(curl.get(), method, url, body, content_type, options, receiver);
-    curl_ = std::move(curl);
+    auto handles = std::move(handles_);  // so that the callbacks cannot use this client during the request
+    auto response = detail::send(handles, method, url, body, content_type, options, receiver);
+    handles_ = std::move(handles);
     return response;
   }
 
-  std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl_;
+  detail::Handles handles_;
 };
 
 // The same functions for a single request, each with a connection of its own
