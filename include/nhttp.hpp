@@ -241,24 +241,24 @@ inline std::size_t on_write(char* bytes, std::size_t, std::size_t size, void* us
   return transfer.stopped_by_callback || transfer.too_large ? CURL_WRITEFUNC_ERROR : size;
 }
 
-// Like curl_easy_perform, which cannot be woken up while it waits for the server. Returns CURLE_ABORTED_BY_CALLBACK
-// when asked to stop.
+// Like curl_easy_perform, but returns CURLE_ABORTED_BY_CALLBACK at once when asked to stop
 inline CURLcode perform(const Handles& handles, const std::stop_token& stop) {
   CURLM* multi = handles.multi.get();
+  CURL* easy = handles.easy.get();
+  if (curl_multi_add_handle(multi, easy) != CURLM_OK) return CURLE_FAILED_INIT;
+  const auto remove = [multi](CURL* added) { curl_multi_remove_handle(multi, added); };
+  const std::unique_ptr<CURL, decltype(remove)> remove_at_the_end(easy, remove);
   const std::stop_callback wake_up(stop, [multi] { curl_multi_wakeup(multi); });
-  if (curl_multi_add_handle(multi, handles.easy.get()) != CURLM_OK) return CURLE_FAILED_INIT;
-  CURLMcode status = CURLM_OK;
-  int running = 1;
-  while (running && status == CURLM_OK && !stop.stop_requested()) {
-    status = curl_multi_perform(multi, &running);
-    // Waits until something arrives, a timeout is due or wake_up is called
-    if (running && status == CURLM_OK) status = curl_multi_poll(multi, nullptr, 0, 1000, nullptr);
+
+  while (!stop.stop_requested()) {
+    // Sends and receives what it can without waiting
+    int unused = 0;
+    if (curl_multi_perform(multi, &unused) != CURLM_OK) return CURLE_FAILED_INIT;
+    if (const CURLMsg* done = curl_multi_info_read(multi, &unused)) return done->data.result;
+    // Waits until there is more to do, wake_up is called or a second has passed
+    if (curl_multi_poll(multi, nullptr, 0, 1000, nullptr) != CURLM_OK) return CURLE_FAILED_INIT;
   }
-  CURLcode result = status == CURLM_OK ? CURLE_ABORTED_BY_CALLBACK : CURLE_FAILED_INIT;
-  int left = 0;
-  if (const CURLMsg* done = curl_multi_info_read(multi, &left)) result = done->data.result;
-  curl_multi_remove_handle(multi, handles.easy.get());  // closes the connection if the transfer has not ended
-  return result;
+  return CURLE_ABORTED_BY_CALLBACK;
 }
 
 // Sends one request, without following redirects
